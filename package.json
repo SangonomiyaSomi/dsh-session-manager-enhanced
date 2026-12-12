@@ -1,0 +1,48 @@
+{
+  "name": "dsh-session-manager-enhanced",
+  "version": "0.0.1",
+  "private": false,
+  "type": "module",
+  "description": "Session and message manager for the DSH Web UI: browse sessions across workspaces, search messages and clean up conversations. · DSH Web 会话与消息管理增强版。",
+  "keywords": [
+    "dsh-plugin",
+    "dsh",
+    "deepseek-harness",
+    "session",
+    "session-management",
+    "messages",
+    "web-ui"
+  ],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/SangonomiyaSomi/dsh-session-manager-enhanced.git"
+  },
+  "main": "./index.js",
+  "exports": {
+    ".": "./index.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "cordis.patch.yml",
+    "locale",
+    "docs",
+    "icon.svg",
+    "assets",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "check": "node --check index.js"
+  },
+  "engines": {
+    "dsh": ">=0.2.3-alpha.2 <0.4.0-0"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}

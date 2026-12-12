@@ -1,0 +1,6 @@
+# dsh-session-manager-enhanced bundle layer.
+# The profile's bundle stack owns this file: install, enable or remove the plugin
+# through Plugin Manager (profile bundles), not by editing the list here.
+- insert:
+    - id: dsh-session-manager-enhanced
+      name: 'dsh-session-manager-enhanced'
