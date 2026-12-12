@@ -1,11 +1,6 @@
 /**
- * dsh-session-manager-enhanced — Host half.
+ * dsh-session-manager-enhanced — Host entry.
  *
- * The bundle currently ships the installable skeleton: manifest, bundle patch,
- * localized display metadata and an icon. Session and message management
- * capabilities are added here once their scope is agreed; keep this module a
- * plain Cordis plugin so the row stays activatable in the meantime.
+ * Keeps the package entry stable while the implementation lives in lib/.
  */
-export function apply(ctx) {
-  ctx.logger?.debug?.('dsh-session-manager-enhanced: skeleton active');
-}
+export { apply, inject, name, VERSION } from './lib/host.js'

@@ -3,5 +3,5 @@ name: SangonomiyaSomi/dsh-session-manager-enhanced
 category: session
 icon: https://raw.githubusercontent.com/SangonomiyaSomi/dsh-session-manager-enhanced/main/assets/icon-180.png
 description:
-  en: Session and message management for the DSH Web UI, listing sessions across workspaces with message search and cleanup.
-  zh: DSH Web 界面的会话与消息管理：跨工作区列出会话，支持消息检索与清理。
+  en: Enhanced session manager for the DSH Web UI: list sessions across workspaces, select many, move, archive, delete, export/import zip or tar.gz backups, and rescue unsent composer drafts.
+  zh: DSH Web 会话管理增强版：跨工作区列出会话，支持多选、移动、归档、删除、导入导出 zip/tar.gz 备份，并救援输入框里的草稿。

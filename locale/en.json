@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Session manager enhanced",
-    "description": "Session and message management for the DSH Web UI: browse sessions across workspaces, search their messages and clean up conversations you no longer need. Version 0.0.1 is the installable skeleton; the management page arrives in 0.1.0."
+    "description": "Manage DSH sessions across workspaces: move, archive, delete, export and import zip/tar.gz backups, and rescue unsent composer drafts. A pinned sidebar entry plus session and workspace context menus."
   }
 }
