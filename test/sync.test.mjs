@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -21,7 +21,7 @@ import {
   writeConfig,
 } from '../lib/sync.js'
 
-async function setup() {
+async function setup(objectFormat) {
   const root = await mkdtemp(join(tmpdir(), 'dsh-sync-'))
   const home = join(root, 'dsh-home')
   const sessions = join(home, 'sessions')
@@ -31,7 +31,10 @@ async function setup() {
   await mkdir(sessions, { recursive: true })
   await mkdir(workspace, { recursive: true })
   await mkdir(repo, { recursive: true })
-  execFileSync('git', ['init', '--bare', remote], { stdio: 'ignore' })
+  const initArgs = ['init']
+  if (objectFormat) initArgs.push('--object-format=' + objectFormat)
+  initArgs.push('--bare', remote)
+  execFileSync('git', initArgs, { stdio: 'ignore' })
   execFileSync('git', ['-C', remote, 'symbolic-ref', 'HEAD', 'refs/heads/main'])
   process.env.DSH_HOME = home
   const config = {
@@ -147,6 +150,40 @@ test('backup writes one zip, skips unchanged content, and tracks archive changes
   assert.equal(execFileSync('git', ['-C', ctx.repo, 'log', '--oneline'], { encoding: 'utf8' }).trim().split('\n').length, 3)
 })
 
+test('backup initialises the local repo with the remote object format', async () => {
+  const ctx = await setup('sha256')
+  const id = 'session-sha256'
+  await writeSession(ctx, id, 'sha256')
+  await writeRegistry(ctx, [id])
+  const result = await runBackup(ctx.config, options(ctx))
+  assert.equal(result.pushed, true)
+  assert.equal(execFileSync('git', ['-C', ctx.repo, 'rev-parse', '--show-object-format'], { encoding: 'utf8' }).trim(), 'sha256')
+  const remoteFormat = execFileSync('git', ['-C', ctx.remote, 'rev-parse', '--show-object-format'], { encoding: 'utf8' }).trim()
+  assert.equal(remoteFormat, 'sha256')
+})
+
+test('a failed push is retried even when the session set is unchanged', async () => {
+  const ctx = await setup()
+  const id = 'session-retry'
+  await writeSession(ctx, id, 'retry')
+  await writeRegistry(ctx, [id])
+  execFileSync('git', ['init', '-b', 'main'], { cwd: ctx.repo, stdio: 'ignore' })
+  execFileSync('git', ['-C', ctx.repo, 'remote', 'add', 'origin', ctx.config.remoteUrl])
+  const hook = join(ctx.repo, '.git', 'hooks', 'pre-push')
+  await mkdir(join(ctx.repo, '.git', 'hooks'), { recursive: true })
+  await writeFile(hook, '#!/bin/sh\nexit 1\n')
+  await chmod(hook, 0o755)
+  await assert.rejects(runBackup(ctx.config, options(ctx)), /git push failed/)
+  assert.equal((await readState(ctx.repo)).pendingPush, true)
+  await rm(hook, { force: true })
+  const retry = await runBackup(ctx.config, options(ctx))
+  assert.equal(retry.pushed, true)
+  const remoteHead = execFileSync('git', ['-C', ctx.remote, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim()
+  const localHead = execFileSync('git', ['-C', ctx.repo, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim()
+  assert.equal(remoteHead, localHead)
+  assert.equal((await readState(ctx.repo)).pendingPush, false)
+})
+
 test('deletion keep and delete modes update the index and tombstones', async () => {
   const ctx = await setup()
   const id = 'session-b'
@@ -218,4 +255,3 @@ test('connection test reaches a local bare remote', async () => {
   assert.equal(result.ok, true)
   assert.equal(result.found, false)
 })
-

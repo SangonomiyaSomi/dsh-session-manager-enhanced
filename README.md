@@ -8,13 +8,13 @@
 
 ## 状态 / Status
 
-- 当前版本：`0.2.0`
+- 当前版本：`0.2.1`
 - 宿主声明：`>=0.2.3-alpha.2 <0.4.0-0`（`engines.dsh`）
 - 运行环境：DSH Web 界面（`dsh web` 或 Desktop）
 
-0.2.0 已实现下方列出的全部能力；仓库不承诺尚未实现的行为。
+0.2.1 已实现下方列出的全部能力；仓库不承诺尚未实现的行为。
 
-Version 0.2.0 implements everything listed below.
+Version 0.2.1 implements everything listed below.
 
 ## 功能 / Features
 
@@ -58,6 +58,7 @@ Version 0.2.0 implements everything listed below.
 - **远端仓库**：填写 GitHub 仓库 URL（HTTPS 或 SSH）和分支。GitHub 上的空仓库需先手动创建。
 - **三种认证方式**：`Windows 凭据`（Git Credential Manager）、`GitHub CLI`（复用 `gh auth token`，令牌只通过环境变量传给 git）、`HTTPS 令牌`（PAT 写入 Windows 凭据管理器，不落盘、不回传）。
 - **立即备份**：扫描本地新增、修改、归档状态变化和已删除的会话，只为变化的会话重写压缩包；没有变化的文件不动，因此不会重复上传。
+- **哈希算法与重试**：本地仓库自动匹配远端 Git 的 SHA-1/SHA-256 对象格式；推送失败会记录下来，并在下一次备份时重试，不会因为“内容无变化”而永远停在本地。
 - **立即还原**：拉取远端索引，导入本地缺失的会话，更新归档属性；本地内容被改过时保留本地并报告冲突，不会静默覆盖。
 - **自动同步**：勾选后，DSH 关闭时由后台 CLI 执行一次备份；DSH 启动后自动执行一次还原。
 - **同步范围**：全部工作区，或只同步选定的工作区。范围外的会话不会被修改或删除。
