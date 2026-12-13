@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Session manager enhanced",
-    "description": "Manage DSH sessions across workspaces: move, archive, delete, export and import zip/tar.gz backups, and rescue unsent composer drafts. A pinned sidebar entry plus session and workspace context menus."
+    "description": "Manage DSH sessions across workspaces: move, archive, delete, export and import zip/tar.gz backups, rescue unsent composer drafts, and sync sessions and archive state incrementally to your own Git repository. A pinned sidebar entry plus session and workspace context menus."
   }
 }

@@ -1,20 +1,20 @@
 # dsh-session-manager-enhanced
 
-**DSH Web 的会话管理增强版。** 把所有工作区的会话集中到一处，批量移动、归档、删除、导出与导入，并救援会话输入框里还没发出去的草稿。
+**DSH Web 的会话管理增强版。** 把所有工作区的会话集中到一处，批量移动、归档、删除、导出与导入，救援会话输入框里还没发出去的草稿，并支持手动或自动同步到自己的 Git 仓库。
 
-**An enhanced session manager for the DSH Web UI.** Manage every session across workspaces in one place: move, archive, delete, export and import in bulk, and rescue composer drafts that were never sent.
+**An enhanced session manager for the DSH Web UI.** Manage every session across workspaces in one place: move, archive, delete, export and import in bulk, rescue composer drafts that were never sent, and sync sessions to your own Git repository manually or automatically.
 
 ---
 
 ## 状态 / Status
 
-- 当前版本：`0.1.0`
+- 当前版本：`0.2.0`
 - 宿主声明：`>=0.2.3-alpha.2 <0.4.0-0`（`engines.dsh`）
 - 运行环境：DSH Web 界面（`dsh web` 或 Desktop）
 
-0.1.0 已实现下方列出的全部能力；仓库不承诺尚未实现的行为。
+0.2.0 已实现下方列出的全部能力；仓库不承诺尚未实现的行为。
 
-Version 0.1.0 implements everything listed below.
+Version 0.2.0 implements everything listed below.
 
 ## 功能 / Features
 
@@ -50,10 +50,27 @@ Version 0.1.0 implements everything listed below.
 - 复制到剪贴板；
 - 删除草稿。
 
+### 会话同步 / Git sync
+
+把会话按工作区打包，增量同步到自己的 Git 仓库（GitHub 或任何 Git 远端）。同步 Tab 提供：
+
+- **本地仓库目录**：选一个专用目录，插件在这里维护 Git 工作树；空目录会自动 `git init`，已有仓库必须是该目录的根。
+- **远端仓库**：填写 GitHub 仓库 URL（HTTPS 或 SSH）和分支。GitHub 上的空仓库需先手动创建。
+- **三种认证方式**：`Windows 凭据`（Git Credential Manager）、`GitHub CLI`（复用 `gh auth token`，令牌只通过环境变量传给 git）、`HTTPS 令牌`（PAT 写入 Windows 凭据管理器，不落盘、不回传）。
+- **立即备份**：扫描本地新增、修改、归档状态变化和已删除的会话，只为变化的会话重写压缩包；没有变化的文件不动，因此不会重复上传。
+- **立即还原**：拉取远端索引，导入本地缺失的会话，更新归档属性；本地内容被改过时保留本地并报告冲突，不会静默覆盖。
+- **自动同步**：勾选后，DSH 关闭时由后台 CLI 执行一次备份；DSH 启动后自动执行一次还原。
+- **同步范围**：全部工作区，或只同步选定的工作区。范围外的会话不会被修改或删除。
+- **删除同步方式**：`保留远程副本`（本地删除后远端保留，还原时可选择是否恢复）或 `同时删除远程`。
+- **附加选项**：是否包含附件、缺失工作区的回退目录、还原时是否恢复本地已删除的会话。
+
+仓库内按 `workspaces/<工作区>/sessions/<会话>.zip` 存放，每个会话一个包；索引 `.dsh-sync/index.json` 记录工作区与内容指纹。归档是属性变化，也会触发该会话包更新。令牌不会写进配置或索引。
+
 ## 环境需求 / Requirements
 
 - DeepSeek Harness `>=0.2.3-alpha.2 <0.4.0-0`
 - DSH Web 界面（`dsh web` 或 Desktop）
+- 会话同步需要本机 `git`；用 GitHub CLI 认证时需要 `gh`
 
 ## 安装 / Install
 
@@ -73,8 +90,9 @@ dsh plugin add "<本目录绝对路径>"
 2. 在“会话”页筛选、勾选要处理的会话。
 3. 用上方按钮批量移动 / 归档 / 导出 / 删除，或直接操作每一行的 `…` 菜单。
 4. 在“草稿救援”页找回尚未发出的输入内容。
+5. 在“同步”页填本地目录与远端仓库，保存并测试连接后即可手动备份/还原；需要时打开自动同步。
 
-数据全部留在本机，插件不访问网络。
+除“会话同步”外，数据都留在本机；只有启用同步并执行备份/还原时才会访问你配置的 Git 远端。
 
 ## 宿主 API / Host API
 
@@ -88,6 +106,11 @@ dsh plugin add "<本目录绝对路径>"
 | `POST /api/session-manager-enhanced/delete` | 批量删除会话 |
 | `POST /api/session-manager-enhanced/export` | 导出为 zip / tar.gz 附件 |
 | `POST /api/session-manager-enhanced/import` | 从压缩包还原会话 |
+| `POST /api/session-manager-enhanced/sync/status` | 同步配置、仓库状态与上次结果 |
+| `POST /api/session-manager-enhanced/sync/save` | 保存同步配置（可选保存令牌到系统凭据） |
+| `POST /api/session-manager-enhanced/sync/test` | 测试远端连接与认证 |
+| `POST /api/session-manager-enhanced/sync/backup` | 立即备份 |
+| `POST /api/session-manager-enhanced/sync/restore` | 立即还原 |
 
 批量接口返回 `results`，逐项给出 `ok` 或 `error.code / error.message`。
 
@@ -103,18 +126,21 @@ package.json           清单：engines.dsh、dsh.bundle.patch、dsh.client、ex
 cordis.patch.yml       bundle patch：插入插件行
 lib/host.js            宿主端：会话定位、移动、归档、删除、导入导出路由
 lib/archive.js         零依赖 zip / tar.gz 读写
+lib/log-format.js      DSH 会话日志格式：zstd 帧、header、编码/重写
+lib/sync.js            同步引擎：配置、Git、扫描、指纹、索引、备份/还原
+lib/sync-cli.js        离线 CLI：DSH 退出后执行备份
 lib/client.js          客户端：侧栏入口、管理页、弹窗与右键菜单
 locale/{zh,en}.json    插件管理器显示的标题与描述
 icon.svg               插件图标
 assets/icon-180.png    目录卡片图标（位图）
-test/                  编码/路径单元测试与宿主路由集成测试
+test/                  编码/路径、同步引擎与宿主路由集成测试
 docs/awesome-entry.yml 插件目录条目
 ```
 
 ## 开发 / Development
 
 ```sh
-npm run check   # node --check lib/host.js lib/client.js
+npm run check   # 检查 host/client/sync/sync-cli/log-format 语法
 npm test        # node --test test/
 ```
 
@@ -123,6 +149,10 @@ npm test        # node --test test/
 - 运行中的会话不允许移动、归档、删除或导出，避免破坏正在写入的 Agent 状态。
 - 删除会话只移除会话日志与索引记录，无法撤销；被多个会话共享的附件对象会保留。
 - 导入只接受本插件导出的包格式（含 `manifest.json`），上限 1 GiB。
+- 同步使用本机 `git`；需要 Git 2.30+。远端仓库需预先创建，首次推送需有推送权限。
+- 同步只在备份/还原时访问远端；自动备份在 DSH 正常退出时触发，强制结束进程可能来不及执行。
+- 运行中的会话不会进入备份；同一时间只允许一个备份或还原任务。
+- 同步目录是插件专用的 Git 工作树，请不要把其他项目文件放进该目录。
 
 ## 许可 / License
 
