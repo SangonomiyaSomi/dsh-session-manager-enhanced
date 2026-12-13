@@ -1,9 +1,9 @@
 {
   "name": "dsh-session-manager-enhanced",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": false,
   "type": "module",
-  "description": "Session manager for the DSH Web UI: select sessions across workspaces, move, archive, delete, export/import .zip or .tar.gz archives, and rescue composer drafts. · DSH Web 会话管理增强版：跨工作区批量移动、归档、删除、导入导出会话，并救援输入框草稿。",
+  "description": "Session manager for the DSH Web UI: move, archive, delete, export/import sessions and rescue composer drafts, plus manual and automatic Git-backed session sync. · DSH Web 会话管理增强版：跨工作区批量移动、归档、删除、导入导出会话，救援输入框草稿，并支持基于 Git 仓库的手动/自动会话同步。",
   "keywords": [
     "dsh-plugin",
     "dsh",
@@ -14,6 +14,8 @@
     "backup",
     "archive",
     "drafts",
+    "sync",
+    "git",
     "web-ui"
   ],
   "license": "MIT",
@@ -22,6 +24,9 @@
     "url": "git+https://github.com/SangonomiyaSomi/dsh-session-manager-enhanced.git"
   },
   "main": "./index.js",
+  "bin": {
+    "dsh-session-manager-sync": "./lib/sync-cli.js"
+  },
   "exports": {
     ".": "./index.js",
     "./client": "./lib/client.js",
@@ -42,7 +47,7 @@
     "LICENSE"
   ],
   "scripts": {
-    "check": "node --check lib/host.js && node --check lib/client.js",
+    "check": "node --check lib/host.js && node --check lib/client.js && node --check lib/sync.js && node --check lib/sync-cli.js && node --check lib/log-format.js",
     "test": "node --test test/"
   },
   "engines": {
