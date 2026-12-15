@@ -25,7 +25,7 @@
   },
   "main": "./index.js",
   "bin": {
-    "dsh-session-manager-sync": "./lib/sync-cli.js"
+    "dsh-session-manager-sync": "lib/sync-cli.js"
   },
   "exports": {
     ".": "./index.js",

@@ -75,13 +75,23 @@ Version 0.2.1 implements everything listed below.
 
 ## 安装 / Install
 
-从本目录安装：
+### 从 npm 安装（推荐）
+
+```sh
+dsh plugin add dsh-session-manager-enhanced
+```
+
+或在 Web 界面的 **插件 / Plugin Manager → 添加插件 / Add plugin** 里输入包名 `dsh-session-manager-enhanced`（可附加版本号），安装完成后选择 **立即启用 / Enable now**。插件详情页的 **版本 / Versions** 可以检查并更新到后续发布的 npm 版本。
+
+### 从本目录安装
+
+源码开发时从本目录安装：
 
 ```sh
 dsh plugin add "<本目录绝对路径>"
 ```
 
-或在 **插件 / Plugin Manager → 添加插件 / 本地目录** 选择本目录，安装后刷新 Web 界面。
+或在 **插件 / Plugin Manager → 添加插件 / 本地目录** 选择本目录。
 
 本地开发时使用 `link:` 安装，修改 `lib/client.js` 后客户端会热更新；修改 `lib/host.js` 或清单后，在 Plugin Manager 里禁用再启用本插件（或重新安装）以重载宿主端。
 
