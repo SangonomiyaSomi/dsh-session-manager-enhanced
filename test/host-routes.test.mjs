@@ -66,6 +66,7 @@ function makeEntity(registry, path) {
 }
 
 function makeHost(root, workspacePaths) {
+  process.env.DSH_HOME = root
   const services = {}
   const routes = new Map()
   const registry = {
@@ -115,6 +116,47 @@ function makeHost(root, workspacePaths) {
       throw new Error('session not found')
     },
   }
+  const cacheRecords = new Map()
+  const cacheTable = {
+    keys() { return cacheRecords.keys() },
+    entries() { return cacheRecords.entries() },
+    get(id) { return cacheRecords.get(id) },
+    get size() { return cacheRecords.size },
+    async put(id, value) { cacheRecords.set(id, value) },
+    async delete(id) { return cacheRecords.delete(id) },
+    async deleteMany(ids) {
+      let removed = 0
+      for (const id of ids) if (cacheRecords.delete(id)) removed += 1
+      return removed
+    },
+  }
+  services.sessionProjectionCache = {
+    table: cacheTable,
+    recordFor(id) { return cacheRecords.get(id) },
+    async put(id, identity, rows) {
+      cacheRecords.set(id, { identity, rows })
+      const dir = join(root, 'storages', 'session_projcache', 'sessions')
+      await mkdir(dir, { recursive: true })
+      await writeFile(join(dir, `${id}.json`), JSON.stringify({ version: 7, record: { identity, rows } }))
+    },
+  }
+  services.sessionData = {
+    async open(id) {
+      const entry = (await listLogs(root)).find(candidate => candidate.header.id === id)
+      if (!entry) throw new Error('session not found')
+      return {
+        header: entry.header,
+        inheritedEventCount: 0,
+        getStates() {
+          return {
+            asOfSeq: 0,
+            states: { title: { value: 'title-' + id } },
+            meta: { title: { stateVersion: 1, seq: 0 } },
+          }
+        },
+      }
+    },
+  }
   const ctx = {
     effect(fn) { fn() },
     connection: { fetch: { register(definition) { routes.set(definition.path, definition) } } },
@@ -141,7 +183,7 @@ function makeHost(root, workspacePaths) {
     }
     return { status: response.status, bytes: Buffer.from(await response.arrayBuffer()), response }
   }
-  return { root, registry, routes, services, running, call, listLogs: () => listLogs(root) }
+  return { root, registry, routes, services, running, cacheRecords, call, listLogs: () => listLogs(root) }
 }
 
 test('host routes move, archive, export, import and delete real logs', async (t) => {
@@ -244,4 +286,97 @@ test('host routes move, archive, export, import and delete real logs', async (t)
   const missing = await host.call('move', { ids: ['s-one'], targetPath: join(root, 'nope') })
   assert.equal(missing.status, 404)
   assert.equal(missing.json.error.code, 'target-not-exists')
+})
+
+test('host scans and removes only orphan projection cache files', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'dsme-cache-'))
+  const workspaceA = join(root, 'workspace-a')
+  await mkdir(workspaceA, { recursive: true })
+  const host = makeHost(root, [workspaceA])
+  t.after(async () => { await rm(root, { recursive: true, force: true }) })
+
+  await writeSession(root, { id: 's-one', version: 4, cwd: workspaceA, createdAt: 1 })
+  await writeSession(root, { id: 's-two', version: 4, createdAt: 2 })
+  const cacheDir = join(root, 'storages', 'session_projcache', 'sessions')
+  await mkdir(join(cacheDir, 'not-a-cache'), { recursive: true })
+  await writeFile(join(cacheDir, 's-one.json'), '{}')
+  await writeFile(join(cacheDir, 'gone.json'), '{}')
+  // A backup file and a directory must never be considered cache records.
+  await writeFile(join(cacheDir, 's-one.json.bak.1'), '{}')
+  // The projection table is a separate store and must remain untouched.
+  host.cacheRecords.set('s-one', { identity: {}, rows: {} })
+  host.cacheRecords.set('gone', { identity: {}, rows: {} })
+
+  const listed = await host.call('list', {})
+  assert.equal(listed.status, 200)
+  assert.deepEqual(listed.json.cache, {
+    dir: cacheDir,
+    sessionsDir: join(root, 'sessions'),
+    available: true,
+    sessionCount: 2,
+    fileCount: 2,
+    orphanCount: 1,
+    keptCount: 1,
+    skippedCount: 2,
+  })
+
+  const cleaned = await host.call('cache/clean', {})
+  assert.equal(cleaned.status, 200)
+  assert.equal(cleaned.json.ok, true)
+  assert.equal(cleaned.json.removed, 1)
+  assert.equal(cleaned.json.removedFiles, 1)
+  assert.deepEqual(cleaned.json.failed, [])
+  assert.equal(cleaned.json.cache.fileCount, 1)
+  assert.equal(cleaned.json.cache.orphanCount, 0)
+  assert.equal(cleaned.json.cache.keptCount, 1)
+  assert.equal(cleaned.json.cache.skippedCount, 2)
+  assert.deepEqual((await readdir(cacheDir)).sort(), ['not-a-cache', 's-one.json', 's-one.json.bak.1'])
+  // No missing cache was rebuilt and the projection table is unchanged.
+  assert.deepEqual([...host.cacheRecords.keys()].sort(), ['gone', 's-one'])
+
+  // Deleting a session no longer removes its cache automatically.
+  const deleted = await host.call('delete', { ids: ['s-one'] })
+  assert.equal(deleted.json.results[0].ok, true)
+  assert.deepEqual((await readdir(cacheDir)).sort(), ['not-a-cache', 's-one.json', 's-one.json.bak.1'])
+  assert.equal(host.cacheRecords.has('s-one'), true)
+  // The next cleanup sees it as an orphan and removes only that .json file.
+  const cleanedAgain = await host.call('cache/clean', {})
+  assert.equal(cleanedAgain.json.removed, 1)
+  assert.deepEqual((await readdir(cacheDir)).sort(), ['not-a-cache', 's-one.json.bak.1'])
+})
+
+test('cache cleanup refuses missing, empty or invalid session roots', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'dsme-cache-safe-'))
+  const workspaceA = join(root, 'workspace-a')
+  await mkdir(workspaceA, { recursive: true })
+  const host = makeHost(root, [workspaceA])
+  t.after(async () => { await rm(root, { recursive: true, force: true }) })
+  const cacheDir = join(root, 'storages', 'session_projcache', 'sessions')
+  await mkdir(cacheDir, { recursive: true })
+  await writeFile(join(cacheDir, 'gone.json'), '{}')
+
+  const missingRoot = await host.call('cache/clean', {})
+  assert.equal(missingRoot.status, 409)
+  assert.equal(missingRoot.json.error.code, 'sessions-dir-missing')
+  assert.deepEqual(await readdir(cacheDir), ['gone.json'])
+
+  await mkdir(join(root, 'sessions'))
+  const emptyRoot = await host.call('cache/clean', {})
+  assert.equal(emptyRoot.status, 409)
+  assert.equal(emptyRoot.json.error.code, 'sessions-empty')
+  assert.deepEqual(await readdir(cacheDir), ['gone.json'])
+
+  // A workspace bucket with no session directory is still an empty scan.
+  await mkdir(join(root, 'sessions', 'bucket-only'))
+  const emptyBucket = await host.call('cache/clean', {})
+  assert.equal(emptyBucket.status, 409)
+  assert.equal(emptyBucket.json.error.code, 'sessions-empty')
+  assert.deepEqual(await readdir(cacheDir), ['gone.json'])
+
+  await rm(join(root, 'sessions'), { recursive: true, force: true })
+  await writeFile(join(root, 'sessions'), 'not a directory')
+  const invalidRoot = await host.call('cache/clean', {})
+  assert.equal(invalidRoot.status, 409)
+  assert.equal(invalidRoot.json.error.code, 'sessions-dir-invalid')
+  assert.deepEqual(await readdir(cacheDir), ['gone.json'])
 })

@@ -8,13 +8,13 @@
 
 ## 状态 / Status
 
- - 当前版本：`0.2.2`
+- 当前版本：`0.2.3`
 - 宿主声明：`>=0.2.3-alpha.2 <0.4.0-0`（`engines.dsh`）
 - 运行环境：DSH Web 界面（`dsh web` 或 Desktop）
 
- 0.2.2 已实现下方列出的全部能力；仓库不承诺尚未实现的行为。
+ 0.2.3 已实现下方列出的全部能力；仓库不承诺尚未实现的行为。
 
- Version 0.2.2 implements everything listed below.
+ Version 0.2.3 implements everything listed below.
 
 ## 功能 / Features
 
@@ -33,6 +33,7 @@
 - **删除**：二次确认弹窗列出行将删除的会话，可同时清除浏览器里的草稿；删除不可撤销。
 - **导出**：打包为 `.zip`（Windows 默认）或 `.tar.gz`（Linux/macOS 默认），可附带浏览器草稿；包含会话日志、附件与清单。
 - **导入**：选择压缩包并还原到指定工作区；自动识别 `.zip`、`.tar.gz`、`.tgz`，会话 ID 冲突时生成新 ID，包里的草稿会写回浏览器（已有内容的不覆盖）。
+- **清理会话缓存**：比对真实会话目录与 `session_projcache/sessions`，只删除没有对应会话的孤立 `.json` 缓存文件；非 `.json` 文件、备份文件、目录、缓存表和缺失缓存都不处理。确认弹窗会显示会话数、缓存文件数、将删除数与保留数。删除会话本身不会顺带删缓存。
 - 双击一行打开会话，或点行尾“打开”。
 - **运行中的会话**被锁定：不能移动、归档、删除或导出备份。
 
@@ -99,7 +100,7 @@ dsh plugin add "<本目录绝对路径>"
 
 1. 打开左侧栏的**会话管理增强版**图标。
 2. 在“会话”页筛选、勾选要处理的会话。
-3. 用上方按钮批量移动 / 归档 / 导出 / 删除，或直接操作每一行的 `…` 菜单。
+3. 用上方按钮批量移动 / 归档 / 导出 / 删除，或直接操作每一行的 `…` 菜单；需要清理孤立缓存时，点右上角“清理会话缓存”查看比对结果并确认。
 4. 在“草稿救援”页找回尚未发出的输入内容。
 5. 在“同步”页填本地目录与远端仓库，保存并测试连接后即可手动备份/还原；需要时打开自动同步。
 
@@ -115,6 +116,7 @@ dsh plugin add "<本目录绝对路径>"
 | `POST /api/session-manager-enhanced/move` | 批量移动会话到目标工作区 |
 | `POST /api/session-manager-enhanced/archive` | 批量归档或取消归档 |
 | `POST /api/session-manager-enhanced/delete` | 批量删除会话 |
+| `POST /api/session-manager-enhanced/cache/clean` | 只删除没有对应会话目录的孤立 `.json` 缓存文件 |
 | `POST /api/session-manager-enhanced/export` | 导出为 zip / tar.gz 附件 |
 | `POST /api/session-manager-enhanced/import` | 从压缩包还原会话 |
 | `POST /api/session-manager-enhanced/sync/status` | 同步配置、仓库状态与上次结果 |
@@ -159,6 +161,7 @@ npm test        # node --test test/
 
 - 运行中的会话不允许移动、归档、删除或导出，避免破坏正在写入的 Agent 状态。
 - 删除会话只移除会话日志与索引记录，无法撤销；被多个会话共享的附件对象会保留。
+- 清理会话缓存只删除 `session_projcache/sessions` 目录下没有对应会话的孤立 `.json` 文件；不重建缺失缓存，不删除非 `.json` 条目，也不会改动会话日志、会话目录、工作区、归档状态或 `.dsh` 下的其他文件。会话目录缺失、为空或不是普通目录时拒绝执行。
 - 导入只接受本插件导出的包格式（含 `manifest.json`），上限 1 GiB。
 - 同步使用本机 `git`；需要 Git 2.30+。远端仓库需预先创建，首次推送需有推送权限。
 - 同步只在备份/还原时访问远端；自动备份在 DSH 正常退出时触发，强制结束进程可能来不及执行。
