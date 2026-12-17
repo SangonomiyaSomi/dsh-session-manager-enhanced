@@ -8,13 +8,13 @@
 
 ## 状态 / Status
 
-- 当前版本：`0.2.1`
+ - 当前版本：`0.2.2`
 - 宿主声明：`>=0.2.3-alpha.2 <0.4.0-0`（`engines.dsh`）
 - 运行环境：DSH Web 界面（`dsh web` 或 Desktop）
 
-0.2.1 已实现下方列出的全部能力；仓库不承诺尚未实现的行为。
+ 0.2.2 已实现下方列出的全部能力；仓库不承诺尚未实现的行为。
 
-Version 0.2.1 implements everything listed below.
+ Version 0.2.2 implements everything listed below.
 
 ## 功能 / Features
 

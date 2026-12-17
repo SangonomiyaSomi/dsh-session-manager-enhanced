@@ -1,6 +1,6 @@
 {
   "name": "dsh-session-manager-enhanced",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "private": false,
   "type": "module",
   "description": "Session manager for the DSH Web UI: move, archive, delete, export/import sessions and rescue composer drafts, plus manual and automatic Git-backed session sync. · DSH Web 会话管理增强版：跨工作区批量移动、归档、删除、导入导出会话，救援输入框草稿，并支持基于 Git 仓库的手动/自动会话同步。",
