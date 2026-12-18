@@ -219,7 +219,10 @@ test('restore replaces an unchanged local session and reports a conflicted one',
   await runBackup(ctx.config, options(ctx))
   await writeSession(ctx, id, 'one')
   const state = await readState(ctx.repo)
+  // Pretend this device last synced the earlier 'one' archive: both the local
+  // baseline and the last-applied remote fingerprint point at it.
   state.sessions[id].hash = oldHash
+  state.sessions[id].remoteHash = oldHash
   await writeFile(stateFile(ctx.repo), JSON.stringify(state, null, 2))
   const result = await runRestore(ctx.config, options(ctx, { importSession: (buffer, target) => importFromZip(ctx, buffer, target), archiveLocal: (sessionId, archived) => archiveLocal(ctx, sessionId, archived), deleteLocal: sessionId => deleteLocal(ctx, sessionId) }))
   assert.equal(result.counts.updated, 1)

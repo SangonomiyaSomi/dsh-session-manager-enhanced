@@ -1,0 +1,584 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { existsSync } from 'node:fs'
+import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { readArchive } from '../lib/archive.js'
+import { main as cliMain } from '../lib/sync-cli.js'
+import { decodeLog, encodeLog, encodeSegment, projectKey } from '../lib/log-format.js'
+import {
+  configFile,
+  indexFile,
+  listOneDriveFolders,
+  normalizeConfig,
+  oneDriveRoots,
+  readConfig,
+  readIndex,
+  readState,
+  runBackup,
+  runRestore,
+  syncStatus,
+  testConnection,
+  writeConfig,
+} from '../lib/sync.js'
+
+// ---------------------------------------------------------------------------
+// Fixtures: two independent "machines" sharing one OneDrive folder.
+// ---------------------------------------------------------------------------
+
+function machineEnv(home, oneDriveRoot) {
+  return { ...process.env, DSH_HOME: home, DSH_SYNC_ONEDRIVE_ROOT: oneDriveRoot }
+}
+
+async function createMachine(root, name, oneDriveRoot, workspaceName) {
+  const dir = join(root, name)
+  const home = join(dir, 'dsh-home')
+  const sessions = join(home, 'sessions')
+  const workspace = join(dir, workspaceName)
+  await mkdir(sessions, { recursive: true })
+  await mkdir(workspace, { recursive: true })
+  return { name, home, sessions, workspace, env: machineEnv(home, oneDriveRoot) }
+}
+
+async function setupCloud(t) {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-onedrive-'))
+  t.after(async () => { await rm(root, { recursive: true, force: true }) })
+  const oneDriveRoot = join(root, 'OneDrive')
+  const repo = join(oneDriveRoot, 'DSH-Session-Sync')
+  await mkdir(oneDriveRoot, { recursive: true })
+  const A = await createMachine(root, 'A', oneDriveRoot, 'A-workspace')
+  const B = await createMachine(root, 'B', oneDriveRoot, 'B-workspace')
+  return { root, oneDriveRoot, repo, A, B }
+}
+
+function oneDriveConfig(localDir, extra = {}) {
+  return {
+    provider: 'onedrive',
+    localDir,
+    remoteUrl: '',
+    branch: 'main',
+    authMode: 'credential',
+    deleteMode: 'keep',
+    autoBackup: false,
+    autoRestore: false,
+    scope: 'all',
+    workspacePaths: [],
+    includeAttachments: true,
+    fallbackWorkspacePath: '',
+    restoreDeleted: false,
+    ...extra,
+  }
+}
+
+function backupOptions(machine, extra = {}) {
+  return { sessionsRoot: machine.sessions, dshHome: machine.home, env: machine.env, ...extra }
+}
+
+function restoreOptions(machine, extra = {}) {
+  return {
+    sessionsRoot: machine.sessions,
+    dshHome: machine.home,
+    env: machine.env,
+    importSession: (buffer, target) => importFromZip(machine, buffer, target),
+    archiveLocal: (id, archived) => archiveLocal(machine, id, archived),
+    deleteLocal: id => deleteLocal(machine, id),
+    ...extra,
+  }
+}
+
+async function readRegistry(machine) {
+  return JSON.parse(await readFile(join(machine.home, 'storages', 'workspace.json'), 'utf8'))
+}
+
+async function writeRegistry(machine, ids, archived = []) {
+  await mkdir(join(machine.home, 'storages'), { recursive: true })
+  await writeFile(join(machine.home, 'storages', 'workspace.json'), JSON.stringify({
+    global: { archivedSessionIds: archived },
+    tables: { workspaces: { w1: { id: 'w1', path: machine.workspace, title: 'WS ' + machine.name, sessionIds: ids } } },
+  }, null, 2))
+}
+
+function header(id, cwd) {
+  return { version: 4, id, cwd, createdAt: '2026-01-01T00:00:00.000Z', isSeeded: false }
+}
+
+async function writeSession(machine, id, body) {
+  const dir = join(machine.sessions, projectKey(machine.workspace), encodeSegment(id))
+  await mkdir(dir, { recursive: true })
+  const text = JSON.stringify(header(id, machine.workspace)) + '\n' + JSON.stringify({ type: 'message', text: body }) + '\n'
+  await writeFile(join(dir, 'session.jsonl.zstd'), encodeLog(text, true))
+  return dir
+}
+
+async function findSessionDir(machine, id) {
+  let projects = []
+  try { projects = await readdir(machine.sessions, { withFileTypes: true }) } catch { return null }
+  for (const project of projects) {
+    if (!project.isDirectory()) continue
+    const dir = join(machine.sessions, project.name, encodeSegment(id))
+    if (existsSync(dir)) return dir
+  }
+  return null
+}
+
+async function localBody(machine, id) {
+  const dir = await findSessionDir(machine, id)
+  assert.ok(dir, 'local session exists: ' + id)
+  const raw = await readFile(join(dir, 'session.jsonl.zstd'))
+  return decodeLog(raw, true).split('\n')[1]
+}
+
+async function listFiles(dir, prefix = '') {
+  const out = []
+  for (const entry of await readdir(dir, { withFileTypes: true })) {
+    const rel = prefix ? prefix + '/' + entry.name : entry.name
+    if (entry.isDirectory()) out.push(...await listFiles(join(dir, entry.name), rel))
+    else out.push(rel)
+  }
+  return out
+}
+
+// A small stand-in for the real host importer: rewrites the header cwd to the
+// target workspace, writes the log there, registers the session and applies
+// the archive flag, just like lib/host.js does during a real restore.
+async function importFromZip(machine, buffer, target) {
+  const entries = readArchive(buffer)
+  const manifestEntry = entries.find(entry => entry.name === 'session/manifest.json')
+  assert.ok(manifestEntry, 'package has a manifest')
+  const manifest = JSON.parse(manifestEntry.data.toString('utf8'))
+  const logEntry = entries.find(entry => entry.name === 'session/' + manifest.logName)
+  assert.ok(logEntry, 'package has the session log')
+  const compressed = manifest.logName.endsWith('.zstd')
+  const plain = decodeLog(logEntry.data, compressed)
+  const newline = plain.indexOf('\n')
+  const parsedHeader = JSON.parse(plain.slice(0, newline))
+  const id = parsedHeader.id
+  const nextHeader = { ...parsedHeader, cwd: target }
+  const dir = join(machine.sessions, projectKey(target), encodeSegment(id))
+  await mkdir(dir, { recursive: true })
+  await writeFile(join(dir, manifest.logName), encodeLog(JSON.stringify(nextHeader) + plain.slice(newline), compressed))
+  for (const entry of entries) {
+    if (!entry.name.startsWith('attachments/v1/')) continue
+    const rel = entry.name.slice('attachments/v1/'.length)
+    if (!rel) continue
+    const destination = join(machine.home, 'attachments', 'v1', ...rel.split('/'))
+    await mkdir(join(destination, '..'), { recursive: true })
+    await writeFile(destination, entry.data)
+  }
+  const registry = await readRegistry(machine)
+  let entity = Object.values(registry.tables.workspaces).find(item => item.path === target)
+  if (!entity) {
+    entity = { id: 'auto-ws', path: target, title: 'Auto', sessionIds: [] }
+    registry.tables.workspaces[entity.id] = entity
+  }
+  if (!entity.sessionIds.includes(id)) entity.sessionIds.push(id)
+  const archived = new Set(registry.global.archivedSessionIds || [])
+  if (manifest.archived === true) archived.add(id)
+  else archived.delete(id)
+  registry.global.archivedSessionIds = [...archived]
+  await writeFile(join(machine.home, 'storages', 'workspace.json'), JSON.stringify(registry, null, 2))
+  return { ok: true, sessions: [{ sessionId: id, cwd: target, logName: manifest.logName, archived: manifest.archived === true }], drafts: [] }
+}
+
+async function deleteLocal(machine, id) {
+  const dir = await findSessionDir(machine, id)
+  if (dir) await rm(dir, { recursive: true, force: true })
+  const registry = await readRegistry(machine)
+  for (const entity of Object.values(registry.tables.workspaces)) {
+    entity.sessionIds = (entity.sessionIds || []).filter(item => item !== id)
+  }
+  registry.global.archivedSessionIds = (registry.global.archivedSessionIds || []).filter(item => item !== id)
+  await writeFile(join(machine.home, 'storages', 'workspace.json'), JSON.stringify(registry, null, 2))
+}
+
+async function archiveLocal(machine, id, archived) {
+  const registry = await readRegistry(machine)
+  const ids = new Set(registry.global.archivedSessionIds || [])
+  if (archived) ids.add(id)
+  else ids.delete(id)
+  registry.global.archivedSessionIds = [...ids]
+  await writeFile(join(machine.home, 'storages', 'workspace.json'), JSON.stringify(registry, null, 2))
+}
+
+// ---------------------------------------------------------------------------
+// Tests.
+// ---------------------------------------------------------------------------
+
+test('OneDrive: backup on A restores on B, and backup on B restores back on A', async (t) => {
+  const { repo, oneDriveRoot, A, B } = await setupCloud(t)
+  const cfgA = oneDriveConfig(repo, { fallbackWorkspacePath: A.workspace })
+  // A and B keep their workspaces at different absolute paths; B restores
+  // sessions from A into a local fallback workspace.
+  const cfgB = oneDriveConfig(repo, { fallbackWorkspacePath: B.workspace })
+
+  await writeSession(A, 'session-a', 'only A')
+  await writeSession(A, 'session-shared', 'from A')
+  await writeRegistry(A, ['session-a', 'session-shared'])
+
+  // First backup creates the folder inside OneDrive. No Git is involved.
+  const first = await runBackup(cfgA, backupOptions(A))
+  assert.equal(first.ok, true)
+  assert.equal(first.provider, 'onedrive')
+  assert.equal(first.repo.provider, 'onedrive')
+  assert.equal(first.repo.root, oneDriveRoot)
+  assert.equal(first.counts.added, 2)
+  assert.equal(first.counts.modified, 0)
+  assert.equal(first.committed, false)
+  assert.equal(first.pushed, false)
+  assert.equal(existsSync(join(repo, '.git')), false)
+  assert.equal(existsSync(join(repo, '.dsh-sync', 'index.json')), false, 'Git layout is not used for OneDrive')
+  assert.equal(existsSync(indexFile(repo, 'onedrive')), true)
+  assert.equal(existsSync(join(repo, 'dsh-sync', 'index.json')), true)
+  const index = await readIndex(repo, 'onedrive')
+  assert.equal(Object.keys(index.sessions).length, 2)
+  assert.match(index.sessions['session-a'].archivePath, /^workspaces\/[0-9a-f]{16}\/sessions\/session-a\.zip$/)
+  const zipPath = join(repo, ...index.sessions['session-a'].archivePath.split('/'))
+  const manifest = JSON.parse(readArchive(await readFile(zipPath)).find(entry => entry.name === 'session/manifest.json').data.toString('utf8'))
+  assert.equal(manifest.sessionId, 'session-a')
+  assert.equal(manifest.archived, false)
+  const files = await listFiles(repo)
+  assert.equal(files.some(name => name.endsWith('.tmp')), false, 'atomic temporary files are cleaned up')
+  assert.ok(files.includes('workspaces/' + index.sessions['session-a'].workspaceKey + '/workspace.json'))
+
+  // Unchanged content does not rewrite archives or the index.
+  const statBefore = await stat(indexFile(repo, 'onedrive'))
+  const again = await runBackup(cfgA, backupOptions(A))
+  assert.equal(again.ok, true)
+  assert.equal(again.counts.unchanged, 2)
+  assert.equal(again.counts.added, 0)
+  assert.equal(again.counts.modified, 0)
+  assert.equal((await stat(indexFile(repo, 'onedrive'))).mtimeMs, statBefore.mtimeMs)
+  assert.equal((await readIndex(repo, 'onedrive')).updatedAt, index.updatedAt)
+
+  // B sees the shared folder (as after OneDrive has downloaded it) and restores.
+  // B's machine has no A-workspace directory: hide A's folder and give B its own registry.
+  await rm(A.workspace, { recursive: true, force: true })
+  await writeRegistry(B, [])
+  const restored = await runRestore(cfgB, restoreOptions(B))
+  assert.equal(restored.ok, true, JSON.stringify(restored.failed))
+  assert.equal(restored.provider, 'onedrive')
+  assert.equal(restored.repo.provider, 'onedrive')
+  assert.equal(restored.counts.imported, 2)
+  assert.equal(restored.counts.conflicts, 0)
+  assert.equal(restored.counts.failed, 0)
+  assert.equal(restored.remoteSessions, 2)
+  assert.match(await localBody(B, 'session-a'), /only A/)
+  assert.match(await localBody(B, 'session-shared'), /from A/)
+  const registryB = await readRegistry(B)
+  assert.deepEqual(Object.values(registryB.tables.workspaces)[0].sessionIds.slice().sort(), ['session-a', 'session-shared'])
+  const headerB = decodeLog(await readFile(join(await findSessionDir(B, 'session-a'), 'session.jsonl.zstd')), true).split('\n')[0]
+  assert.equal(JSON.parse(headerB).cwd, B.workspace)
+
+  // Restoring again on B with nothing changed is a no-op, not a conflict and
+  // not a stream of rewrites caused by the different workspace path.
+  const restoredAgain = await runRestore(cfgB, restoreOptions(B))
+  assert.equal(restoredAgain.ok, true)
+  assert.equal(restoredAgain.counts.imported, 0)
+  assert.equal(restoredAgain.counts.updated, 0)
+  assert.equal(restoredAgain.counts.skipped, 2)
+  assert.equal(restoredAgain.counts.conflicts, 0)
+
+  // B edits a restored session, archives another and creates its own.
+  await writeSession(B, 'session-a', 'edited on B')
+  await writeSession(B, 'session-b', 'from B')
+  await writeRegistry(B, ['session-a', 'session-shared', 'session-b'], ['session-shared'])
+  const backupB = await runBackup(cfgB, backupOptions(B))
+  assert.equal(backupB.ok, true)
+  assert.equal(backupB.counts.added, 1)
+  assert.equal(backupB.counts.modified, 1)
+  assert.equal(backupB.counts.archived, 1)
+  const indexB = await readIndex(repo, 'onedrive')
+  assert.equal(Object.keys(indexB.sessions).length, 3)
+  assert.equal(indexB.sessions['session-shared'].archived, true)
+  assert.equal(indexB.sessions['session-b'].archived, false)
+
+  // A now restores B's backup: session-b is new, the two existing sessions are updated.
+  await mkdir(A.workspace, { recursive: true })
+  await rm(B.workspace, { recursive: true, force: true })
+  const restoreA = await runRestore(cfgA, restoreOptions(A))
+  assert.equal(restoreA.ok, true, JSON.stringify(restoreA.failed))
+  assert.equal(restoreA.counts.imported, 1)
+  assert.equal(restoreA.counts.updated, 2)
+  assert.equal(restoreA.counts.conflicts, 0)
+  assert.equal(restoreA.counts.failed, 0)
+  assert.match(await localBody(A, 'session-a'), /edited on B/)
+  assert.match(await localBody(A, 'session-b'), /from B/)
+  assert.match(await localBody(A, 'session-shared'), /from A/)
+  const registryA = await readRegistry(A)
+  assert.deepEqual(registryA.tables.workspaces.w1.sessionIds.slice().sort(), ['session-a', 'session-b', 'session-shared'])
+  assert.deepEqual(registryA.global.archivedSessionIds.slice().sort(), ['session-shared'])
+  assert.ok((await findSessionDir(A, 'session-b')).startsWith(join(A.sessions, projectKey(A.workspace))))
+
+  // Stable again on A: the path difference must not cause repeated updates.
+  const restoreAAgain = await runRestore(cfgA, restoreOptions(A))
+  assert.equal(restoreAAgain.ok, true)
+  assert.equal(restoreAAgain.counts.skipped, 3)
+  assert.equal(restoreAAgain.counts.updated, 0)
+  assert.equal(restoreAAgain.counts.imported, 0)
+  assert.equal(restoreAAgain.counts.conflicts, 0)
+
+  // After the first backup following a cross-path restore the archives are
+  // re-based on A's paths once; the backup after that is fully incremental.
+  const rebaseA = await runBackup(cfgA, backupOptions(A))
+  assert.equal(rebaseA.ok, true)
+  assert.equal(rebaseA.counts.modified, 3)
+  const steadyA = await runBackup(cfgA, backupOptions(A))
+  assert.equal(steadyA.counts.unchanged, 3)
+  assert.equal(steadyA.counts.modified, 0)
+})
+
+test('OneDrive: a peer backup keeps sessions this device never synced (even in delete mode)', async (t) => {
+  const { repo, A, B } = await setupCloud(t)
+  const cfgA = oneDriveConfig(repo)
+  await writeSession(A, 'session-from-a', 'A data')
+  await writeRegistry(A, ['session-from-a'])
+  await runBackup(cfgA, backupOptions(A))
+
+  // B has its own session and has never restored or stored A's session.
+  await writeSession(B, 'session-from-b', 'B data')
+  await writeRegistry(B, ['session-from-b'])
+  await rm(A.workspace, { recursive: true, force: true })
+  const cfgBDelete = oneDriveConfig(repo, { deleteMode: 'delete', fallbackWorkspacePath: B.workspace })
+  const backupB = await runBackup(cfgBDelete, backupOptions(B))
+  assert.equal(backupB.ok, true)
+  assert.equal(backupB.counts.added, 1)
+  assert.equal(backupB.counts.otherDevices, 1)
+  assert.equal(backupB.counts.removed, 0)
+  assert.equal(backupB.counts.kept, 0)
+  const index = await readIndex(repo, 'onedrive')
+  assert.deepEqual(Object.keys(index.sessions).sort(), ['session-from-a', 'session-from-b'])
+  const state = await readState(repo, B.env)
+  assert.equal(state.sessions['session-from-a'], undefined, 'foreign sessions are not tombstoned')
+  assert.equal(state.sessions['session-from-b'].deleted, false)
+
+  // A's archive is still present and B can restore it.
+  const restored = await runRestore(cfgBDelete, restoreOptions(B))
+  assert.equal(restored.ok, true)
+  assert.equal(restored.counts.imported, 1)
+  assert.equal(restored.counts.skipped, 1)
+  assert.match(await localBody(B, 'session-from-a'), /A data/)
+})
+
+test('OneDrive: local deletions follow keep/delete modes and can be restored', async (t) => {
+  const { repo, A } = await setupCloud(t)
+  const cfg = oneDriveConfig(repo)
+  const dir = await writeSession(A, 'session-keep', 'keep me')
+  await writeRegistry(A, ['session-keep'])
+  await runBackup(cfg, backupOptions(A))
+  const archivedPath = join(repo, ...(await readIndex(repo, 'onedrive')).sessions['session-keep'].archivePath.split('/'))
+  assert.ok(existsSync(archivedPath))
+
+  await deleteLocal(A, 'session-keep')
+  const kept = await runBackup(cfg, backupOptions(A))
+  assert.equal(kept.ok, true)
+  assert.equal(kept.counts.kept, 1)
+  assert.equal(kept.counts.removed, 0)
+  assert.ok(existsSync(archivedPath))
+  assert.ok((await readIndex(repo, 'onedrive')).sessions['session-keep'])
+  assert.equal((await readState(repo, A.env)).sessions['session-keep'].deleted, true)
+
+  const skipped = await runRestore(cfg, restoreOptions(A))
+  assert.equal(skipped.counts.skipped, 1)
+  assert.equal(skipped.counts.imported, 0)
+  assert.equal(await findSessionDir(A, 'session-keep'), null)
+
+  const restored = await runRestore({ ...cfg, restoreDeleted: true }, restoreOptions(A))
+  assert.equal(restored.ok, true)
+  assert.equal(restored.counts.imported, 1)
+  assert.match(await localBody(A, 'session-keep'), /keep me/)
+  assert.ok((await findSessionDir(A, 'session-keep')))
+  assert.equal((await readState(repo, A.env)).sessions['session-keep'].deleted, false)
+
+  // Deleting locally again with deleteMode=delete removes the archive and index entry.
+  await deleteLocal(A, 'session-keep')
+  const removed = await runBackup({ ...cfg, deleteMode: 'delete' }, backupOptions(A))
+  assert.equal(removed.ok, true)
+  assert.equal(removed.counts.removed, 1)
+  assert.equal(existsSync(archivedPath), false)
+  assert.deepEqual(Object.keys((await readIndex(repo, 'onedrive')).sessions), [])
+  assert.ok(dir.endsWith(encodeSegment('session-keep')))
+})
+
+test('OneDrive: a missing local workspace uses the fallback, or reports a clear failure', async (t) => {
+  const { repo, A, B } = await setupCloud(t)
+  await writeSession(A, 'session-a', 'only A')
+  await writeRegistry(A, ['session-a'])
+  await runBackup(oneDriveConfig(repo), backupOptions(A))
+  await rm(A.workspace, { recursive: true, force: true })
+  await mkdir(join(B.home, 'storages'), { recursive: true })
+  await writeRegistry(B, [])
+
+  const cfgWithoutFallback = oneDriveConfig(repo)
+  const failed = await runRestore(cfgWithoutFallback, restoreOptions(B))
+  assert.equal(failed.ok, false)
+  assert.equal(failed.counts.failed, 1)
+  assert.equal(failed.counts.imported, 0)
+  assert.equal(failed.failed[0].id, 'session-a')
+  assert.equal(failed.failed[0].code, 'workspace-missing')
+  assert.match(failed.failed[0].message, /does not exist on this device/)
+  assert.equal(await findSessionDir(B, 'session-a'), null)
+
+  const cfgWithFallback = oneDriveConfig(repo, { fallbackWorkspacePath: B.workspace })
+  const restored = await runRestore(cfgWithFallback, restoreOptions(B))
+  assert.equal(restored.ok, true)
+  assert.equal(restored.counts.imported, 1)
+  assert.match(await localBody(B, 'session-a'), /only A/)
+})
+
+test('OneDrive: validation accepts only dedicated subfolders inside a detected OneDrive root', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-onedrive-rules-'))
+  t.after(async () => { await rm(root, { recursive: true, force: true }) })
+  const oneDriveRoot = join(root, 'OneDrive')
+  const outside = join(root, 'outside')
+  const repo = join(oneDriveRoot, 'DSH-Session-Sync')
+  await mkdir(oneDriveRoot, { recursive: true })
+  await mkdir(outside, { recursive: true })
+  const env = machineEnv(join(root, 'dsh-home'), oneDriveRoot)
+
+  assert.deepEqual(oneDriveRoots(env), [oneDriveRoot])
+  // The explicit override is authoritative even when other OneDrive variables exist.
+  assert.deepEqual(oneDriveRoots({ ...env, OneDriveConsumer: outside, OneDrive: outside }), [oneDriveRoot])
+  assert.deepEqual(oneDriveRoots({ ...env, DSH_SYNC_ONEDRIVE_ROOT: join(root, 'missing') }, {}), [])
+
+  const config = oneDriveConfig(repo)
+  const normalized = normalizeConfig(config, { env })
+  assert.equal(normalized.provider, 'onedrive')
+  assert.equal(normalized.localDir, repo)
+  assert.equal(normalized.remoteUrl, '')
+
+  const rejects = (candidate, pattern) => assert.throws(() => normalizeConfig(candidate, { env }), error => error.code === 'config-invalid' && pattern.test(error.message))
+  rejects({ ...config, localDir: outside }, /inside OneDrive/)
+  rejects({ ...config, localDir: join(oneDriveRoot, '..', 'outside') }, /inside OneDrive/)
+  rejects({ ...config, localDir: oneDriveRoot }, /OneDrive root itself/)
+  rejects({ ...config, localDir: oneDriveRoot + '-sibling' }, /inside OneDrive/)
+  rejects({ ...config, provider: 'dropbox' }, /provider is invalid/)
+  rejects({ ...config, localDir: '' }, /localDir is required/)
+
+  // A configuration saved by v0.2.3 has no provider field and keeps working as Git.
+  const legacy = normalizeConfig({
+    localDir: join(root, 'git-repo'), remoteUrl: 'https://github.com/you/dsh-session-sync.git', branch: 'main',
+    authMode: 'credential', deleteMode: 'keep', autoBackup: true, autoRestore: true, scope: 'all',
+    workspacePaths: [], includeAttachments: true, fallbackWorkspacePath: '', restoreDeleted: false,
+  }, { env })
+  assert.equal(legacy.provider, 'git')
+
+  // Git mode still requires a remote URL; OneDrive mode does not.
+  assert.throws(() => normalizeConfig({ ...config, provider: 'git', localDir: join(root, 'git-repo'), remoteUrl: '' }, { env }), /remoteUrl is required/)
+
+  // testConnection is read-only for a missing folder and proves writability for an existing one.
+  const absent = await testConnection(config, { env })
+  assert.deepEqual(absent, {
+    ok: true, provider: 'onedrive', localDir: repo, root: oneDriveRoot,
+    exists: false, writable: false, initialized: false, remoteSessions: 0, updatedAt: null,
+  })
+  assert.equal(existsSync(repo), false, 'testing a connection does not create the folder')
+
+  await mkdir(repo, { recursive: true })
+  const present = await testConnection(config, { env })
+  assert.equal(present.ok, true)
+  assert.equal(present.exists, true)
+  assert.equal(present.writable, true)
+  assert.equal(present.initialized, false)
+  assert.equal(present.remoteSessions, 0)
+  assert.deepEqual(await readdir(repo), [], 'write probe is removed')
+})
+
+test('OneDrive: restore before any backup explains that the folder or index is missing', async (t) => {
+  const { repo, B } = await setupCloud(t)
+  const cfg = oneDriveConfig(repo, { fallbackWorkspacePath: B.workspace })
+  await assert.rejects(runRestore(cfg, restoreOptions(B)), error => error.code === 'repo-missing' && /does not exist on this device/.test(error.message))
+  await mkdir(repo, { recursive: true })
+  await assert.rejects(runRestore(cfg, restoreOptions(B)), error => error.code === 'index-missing' && /No backup index/.test(error.message))
+})
+
+test('OneDrive: folder picker lists only visible subfolders and never leaves OneDrive', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-onedrive-list-'))
+  t.after(async () => { await rm(root, { recursive: true, force: true }) })
+  const oneDriveRoot = join(root, 'OneDrive')
+  const outside = join(root, 'outside')
+  await mkdir(oneDriveRoot, { recursive: true })
+  await mkdir(join(oneDriveRoot, 'Projects', 'Alpha'), { recursive: true })
+  await mkdir(join(oneDriveRoot, 'DSH-Session-Sync'), { recursive: true })
+  await mkdir(join(oneDriveRoot, '.hidden'), { recursive: true })
+  await mkdir(join(oneDriveRoot, 'Projects', '.git'), { recursive: true })
+  await mkdir(join(oneDriveRoot, 'dsh-sync'), { recursive: true })
+  await mkdir(outside, { recursive: true })
+  await writeFile(join(oneDriveRoot, 'notes.txt'), 'not a folder')
+  const env = machineEnv(join(root, 'dsh-home'), oneDriveRoot)
+
+  const top = await listOneDriveFolders('', { env })
+  assert.equal(top.ok, true)
+  assert.deepEqual(top.roots, [oneDriveRoot])
+  assert.equal(top.root, oneDriveRoot)
+  assert.equal(top.path, oneDriveRoot)
+  assert.equal(top.suggestedDir, join(oneDriveRoot, 'DSH-Session-Sync'))
+  assert.equal(top.parent, null)
+  assert.equal(top.relative, '')
+  assert.deepEqual(top.folders.map(folder => folder.name), ['DSH-Session-Sync', 'Projects'])
+
+  const projects = await listOneDriveFolders(join(oneDriveRoot, 'Projects'), { env })
+  assert.equal(projects.root, oneDriveRoot)
+  assert.equal(projects.path, join(oneDriveRoot, 'Projects'))
+  assert.equal(projects.relative, 'Projects')
+  assert.equal(projects.parent, oneDriveRoot)
+  assert.deepEqual(projects.folders, [{ name: 'Alpha', path: join(oneDriveRoot, 'Projects', 'Alpha') }])
+
+  const explicitRoot = await listOneDriveFolders(oneDriveRoot, { env })
+  assert.deepEqual(explicitRoot.folders.map(folder => folder.name), top.folders.map(folder => folder.name))
+
+  const rejects = async (path, code) => assert.rejects(listOneDriveFolders(path, { env }), error => error.code === code)
+  await rejects(join(root, 'OneDrive', '..', 'outside'), 'onedrive-outside')
+  await rejects(join(oneDriveRoot, 'Projects', 'Missing'), 'onedrive-folder-missing')
+  await rejects(join(oneDriveRoot, 'notes.txt'), 'repo-invalid')
+  await rejects('relative/path', 'config-invalid')
+
+  const none = await listOneDriveFolders('', { env: { ...env, DSH_SYNC_ONEDRIVE_ROOT: join(root, 'missing') } })
+  assert.deepEqual(none.roots, [])
+  assert.equal(none.path, null)
+  assert.deepEqual(none.folders, [])
+})
+
+test('OneDrive: status, saved configuration and the offline backup CLI use the OneDrive provider', async (t) => {
+  const { repo, oneDriveRoot, A } = await setupCloud(t)
+  const cfg = oneDriveConfig(repo, { autoBackup: true, autoRestore: true })
+  const file = configFile(A.env)
+
+  const saved = await writeConfig(cfg, file, A.env)
+  assert.equal(saved.provider, 'onedrive')
+  assert.equal((await readConfig(file, A.env)).provider, 'onedrive')
+  assert.equal((await readConfig(file, A.env)).localDir, repo)
+
+  const before = await syncStatus(null, { configFile: file, env: A.env })
+  assert.equal(before.configured, true)
+  assert.equal(before.config.provider, 'onedrive')
+  assert.equal(before.oneDrive.currentRoot, oneDriveRoot)
+  assert.deepEqual(before.oneDrive.roots, [oneDriveRoot])
+  assert.equal(before.oneDrive.suggestedDir, join(oneDriveRoot, 'DSH-Session-Sync'))
+  assert.deepEqual(before.repo, { provider: 'onedrive', localDir: repo, root: oneDriveRoot, exists: false, initialized: false })
+  assert.equal(before.index.sessions, 0)
+  assert.equal(before.state.lastBackup, null)
+  assert.equal(before.state.pendingPush, false)
+
+  await writeSession(A, 'session-cli', 'written by the offline CLI')
+  await writeRegistry(A, ['session-cli'])
+
+  // DSH's shutdown hook runs exactly this CLI entry with the saved config.
+  const cliResult = await cliMain(['backup', '--config', file], A.env)
+  assert.equal(cliResult.ok, true)
+  assert.equal(cliResult.provider, 'onedrive')
+  assert.equal(cliResult.counts.added, 1)
+  assert.equal(cliResult.committed, false)
+  assert.equal(existsSync(join(repo, '.git')), false)
+  assert.equal(existsSync(join(repo, 'dsh-sync', 'index.json')), true)
+
+  const after = await syncStatus(null, { configFile: file, env: A.env })
+  assert.equal(after.repo.exists, true)
+  assert.equal(after.repo.initialized, true)
+  assert.equal(after.index.sessions, 1)
+  assert.equal(typeof after.state.lastBackup, 'string')
+  assert.equal(after.state.pendingPush, false)
+  const tested = await testConnection((await readConfig(file, A.env)), { env: A.env })
+  assert.equal(tested.initialized, true)
+  assert.equal(tested.remoteSessions, 1)
+})
