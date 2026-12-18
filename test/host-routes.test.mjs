@@ -380,3 +380,79 @@ test('cache cleanup refuses missing, empty or invalid session roots', async (t) 
   assert.equal(invalidRoot.json.error.code, 'sessions-dir-invalid')
   assert.deepEqual(await readdir(cacheDir), ['gone.json'])
 })
+
+test('host exposes OneDrive folder browsing, status and OneDrive provider settings', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'dsme-onedrive-routes-'))
+  const workspace = join(root, 'workspace')
+  const oneDriveRoot = join(root, 'OneDrive')
+  const repo = join(oneDriveRoot, 'DSH-Session-Sync')
+  await mkdir(workspace, { recursive: true })
+  await mkdir(join(oneDriveRoot, 'Projects', 'Alpha'), { recursive: true })
+  const previousRoot = process.env.DSH_SYNC_ONEDRIVE_ROOT
+  process.env.DSH_SYNC_ONEDRIVE_ROOT = oneDriveRoot
+  t.after(async () => {
+    if (previousRoot === undefined) delete process.env.DSH_SYNC_ONEDRIVE_ROOT
+    else process.env.DSH_SYNC_ONEDRIVE_ROOT = previousRoot
+    await rm(root, { recursive: true, force: true })
+  })
+  const host = makeHost(root, [workspace])
+
+  const listed = await host.call('sync/onedrive/folders', {})
+  assert.equal(listed.status, 200)
+  assert.equal(listed.json.ok, true)
+  assert.deepEqual(listed.json.roots, [oneDriveRoot])
+  assert.equal(listed.json.root, oneDriveRoot)
+  assert.equal(listed.json.path, oneDriveRoot)
+  assert.equal(listed.json.parent, null)
+  assert.equal(listed.json.suggestedDir, join(oneDriveRoot, 'DSH-Session-Sync'))
+  assert.deepEqual(listed.json.folders, [{ name: 'Projects', path: join(oneDriveRoot, 'Projects') }])
+
+  const nested = await host.call('sync/onedrive/folders', { path: join(oneDriveRoot, 'Projects') })
+  assert.equal(nested.status, 200)
+  assert.equal(nested.json.parent, oneDriveRoot)
+  assert.deepEqual(nested.json.folders, [{ name: 'Alpha', path: join(oneDriveRoot, 'Projects', 'Alpha') }])
+
+  const outside = await host.call('sync/onedrive/folders', { path: root })
+  assert.equal(outside.status, 500)
+  assert.equal(outside.json.ok, false)
+  assert.equal(outside.json.error.code, 'onedrive-outside')
+
+  // Status reports the detected OneDrive roots even before anything is configured.
+  const initial = await host.call('sync/status', {})
+  assert.equal(initial.status, 200)
+  assert.equal(initial.json.configured, false)
+  assert.deepEqual(initial.json.oneDrive.roots, [oneDriveRoot])
+  assert.equal(initial.json.oneDrive.suggestedDir, join(oneDriveRoot, 'DSH-Session-Sync'))
+
+  const config = {
+    provider: 'onedrive', localDir: repo, branch: 'main', authMode: 'credential', deleteMode: 'keep',
+    autoBackup: false, autoRestore: false, scope: 'all', workspacePaths: [], includeAttachments: true,
+    fallbackWorkspacePath: workspace, restoreDeleted: false,
+  }
+  // The OneDrive root itself is rejected with a client-facing validation error.
+  const invalid = await host.call('sync/save', { config: { ...config, localDir: oneDriveRoot } })
+  assert.equal(invalid.json.ok, false)
+  assert.equal(invalid.json.error.code, 'config-invalid')
+  assert.match(invalid.json.error.message, /subfolder inside OneDrive/)
+  assert.equal((await host.call('sync/status', {})).json.configured, false, 'invalid settings are not saved')
+
+  const saved = await host.call('sync/save', { config })
+  assert.equal(saved.status, 200)
+  assert.equal(saved.json.ok, true)
+  assert.equal(saved.json.configured, true)
+  assert.equal(saved.json.config.provider, 'onedrive')
+  assert.equal(saved.json.config.localDir, repo)
+  assert.deepEqual(saved.json.repo, { provider: 'onedrive', localDir: repo, root: oneDriveRoot, exists: false, initialized: false })
+  assert.equal(saved.json.oneDrive.currentRoot, oneDriveRoot)
+
+  const tested = await host.call('sync/test', {})
+  assert.equal(tested.status, 200)
+  assert.equal(tested.json.result.provider, 'onedrive')
+  assert.equal(tested.json.result.exists, false)
+  assert.equal(tested.json.result.localDir, repo)
+
+  const status = await host.call('sync/status', {})
+  assert.equal(status.json.configured, true)
+  assert.equal(status.json.config.provider, 'onedrive')
+  assert.equal(status.json.state.pendingPush, false)
+})
