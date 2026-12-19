@@ -129,6 +129,60 @@ async function localBody(machine, id) {
   return decodeLog(raw, true).split('\n')[1]
 }
 
+async function writeTitledSession(machine, id, texts, titles) {
+  const dir = join(machine.sessions, projectKey(machine.workspace), encodeSegment(id))
+  await mkdir(dir, { recursive: true })
+  const lines = [JSON.stringify(header(id, machine.workspace))]
+  let seq = 1
+  for (const entry of titles) {
+    const title = typeof entry === 'string' ? entry : entry.title
+    const provider = typeof entry === 'object' && entry !== null && entry.kind === 'provider'
+    lines.push(JSON.stringify({
+      type: 'session/title', seq: seq++, time: 1797000000000 + seq,
+      data: {
+        title,
+        messageSeqs: [],
+        source: provider ? { kind: 'provider', provider: 'stub-title-provider' } : { kind: 'user' },
+      },
+    }))
+  }
+  for (const text of texts) lines.push(JSON.stringify({ type: 'message', text }))
+  await writeFile(join(dir, 'session.jsonl.zstd'), encodeLog(lines.join('\n') + '\n', true))
+  return dir
+}
+
+async function appendUserTitle(machine, id, title) {
+  const dir = await findSessionDir(machine, id)
+  const raw = await readFile(join(dir, 'session.jsonl.zstd'))
+  const text = decodeLog(raw, true)
+  const lines = text.split('\n').filter(Boolean)
+  let maxSeq = 0
+  for (const line of lines) {
+    try { maxSeq = Math.max(maxSeq, Number(JSON.parse(line).seq) || 0) } catch { /* header has no seq */ }
+  }
+  lines.push(JSON.stringify({ type: 'session/title', seq: maxSeq + 1, time: Date.now(), data: { title, messageSeqs: [], source: { kind: 'user' } } }))
+  await writeFile(join(dir, 'session.jsonl.zstd'), encodeLog(lines.join('\n') + '\n', true))
+}
+
+async function titlesOf(machine, id) {
+  const dir = await findSessionDir(machine, id)
+  assert.ok(dir, 'local session exists: ' + id)
+  const raw = await readFile(join(dir, 'session.jsonl.zstd'))
+  const out = []
+  for (const line of decodeLog(raw, true).split('\n').slice(1)) {
+    if (!line) continue
+    const event = JSON.parse(line)
+    if (event.type === 'session/title') out.push({ title: event.data.title, kind: event.data.source.kind })
+  }
+  return out
+}
+
+async function localLogText(machine, id) {
+  const dir = await findSessionDir(machine, id)
+  assert.ok(dir, 'local session exists: ' + id)
+  return decodeLog(await readFile(join(dir, 'session.jsonl.zstd')), true)
+}
+
 async function listFiles(dir, prefix = '') {
   const out = []
   for (const entry of await readdir(dir, { withFileTypes: true })) {
@@ -326,6 +380,58 @@ test('OneDrive: backup on A restores on B, and backup on B restores back on A', 
   const steadyA = await runBackup(cfgA, backupOptions(A))
   assert.equal(steadyA.counts.unchanged, 3)
   assert.equal(steadyA.counts.modified, 0)
+})
+
+test('OneDrive: session titles travel inside the log across devices and renames trigger an incremental backup', async (t) => {
+  const { repo, A, B } = await setupCloud(t)
+  const cfgA = oneDriveConfig(repo, { fallbackWorkspacePath: A.workspace })
+  const cfgB = oneDriveConfig(repo, { fallbackWorkspacePath: B.workspace })
+  await writeTitledSession(A, 'session-title', ['hello'], [{ title: '自动生成的标题', kind: 'provider' }, '手动命名的标题'])
+  await writeRegistry(A, ['session-title'])
+
+  const first = await runBackup(cfgA, backupOptions(A))
+  assert.equal(first.ok, true)
+  assert.equal(first.counts.added, 1)
+  const index = await readIndex(repo, 'onedrive')
+  const zip = readArchive(await readFile(join(repo, ...index.sessions['session-title'].archivePath.split('/'))))
+  const packaged = zip.find(entry => entry.name === 'session/session.jsonl.zstd')
+  assert.ok(packaged, 'the complete session log is archived')
+  const packagedEvents = decodeLog(packaged.data, true).split('\n').slice(1).filter(Boolean).map(line => JSON.parse(line)).filter(event => event.type === 'session/title')
+  assert.deepEqual(packagedEvents.map(event => event.data.title), ['自动生成的标题', '手动命名的标题'])
+  assert.equal(packagedEvents[1].data.source.kind, 'user')
+
+  // The peer gets the same latest title (a user rename pins it over provider titles).
+  await rm(A.workspace, { recursive: true, force: true })
+  await writeRegistry(B, [])
+  const restoredB = await runRestore(cfgB, restoreOptions(B))
+  assert.equal(restoredB.ok, true, JSON.stringify(restoredB.failed))
+  assert.deepEqual(await titlesOf(B, 'session-title'), [
+    { title: '自动生成的标题', kind: 'provider' },
+    { title: '手动命名的标题', kind: 'user' },
+  ])
+  assert.match(await localLogText(B, 'session-title'), /hello/)
+
+  // Rename on B: only the log gains a title event, and the next backup notices.
+  await appendUserTitle(B, 'session-title', '在 B 机重命名')
+  const backupB = await runBackup(cfgB, backupOptions(B))
+  assert.equal(backupB.ok, true)
+  assert.equal(backupB.counts.modified, 1)
+  const titleManifest = readArchive(await readFile(join(repo, ...(await readIndex(repo, 'onedrive')).sessions['session-title'].archivePath.split('/'))))
+  const secondEvents = decodeLog(titleManifest.find(entry => entry.name === 'session/session.jsonl.zstd').data, true).split('\n').slice(1).filter(Boolean).map(line => JSON.parse(line)).filter(event => event.type === 'session/title')
+  assert.deepEqual(secondEvents.map(event => event.data.title), ['自动生成的标题', '手动命名的标题', '在 B 机重命名'])
+
+  // A gets the rename back through OneDrive; nothing else in the log changed.
+  await mkdir(A.workspace, { recursive: true })
+  await rm(B.workspace, { recursive: true, force: true })
+  const restoredA = await runRestore(cfgA, restoreOptions(A))
+  assert.equal(restoredA.ok, true, JSON.stringify(restoredA.failed))
+  assert.equal(restoredA.counts.updated, 1)
+  assert.deepEqual(await titlesOf(A, 'session-title'), [
+    { title: '自动生成的标题', kind: 'provider' },
+    { title: '手动命名的标题', kind: 'user' },
+    { title: '在 B 机重命名', kind: 'user' },
+  ])
+  assert.match(await localLogText(A, 'session-title'), /hello/)
 })
 
 test('OneDrive: a peer backup keeps sessions this device never synced (even in delete mode)', async (t) => {

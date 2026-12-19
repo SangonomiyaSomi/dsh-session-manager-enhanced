@@ -1,20 +1,20 @@
 # dsh-session-manager-enhanced
 
-**DSH Web 的会话管理增强版。** 把所有工作区的会话集中到一处，批量移动、归档、删除、导出与导入，救援会话输入框里还没发出去的草稿，并支持手动或自动同步到自己的 Git 仓库或 OneDrive 文件夹。
+**DSH Web 的会话管理增强版。** 把所有工作区的会话集中到一处，批量移动、归档、删除、导出与导入，救援会话输入框里还没发出去的草稿，并支持手动或自动同步到自己的 Git 仓库或 OneDrive 文件夹；会话标题随日志同步，置顶顺序、手动排序与排序模式也可以一并同步。
 
-**An enhanced session manager for the DSH Web UI.** Manage every session across workspaces in one place: move, archive, delete, export and import in bulk, rescue composer drafts that were never sent, and sync sessions to your own Git repository or a OneDrive folder, manually or automatically.
+**An enhanced session manager for the DSH Web UI.** Manage every session across workspaces in one place: move, archive, delete, export and import in bulk, rescue composer drafts that were never sent, and sync sessions to your own Git repository or a OneDrive folder, manually or automatically. Session titles travel with their logs; pinned order, manual order and the sort mode can be synced too.
 
 ---
 
 ## 状态 / Status
 
-- 当前版本：`0.2.4`
+- 当前版本：`0.2.5`
 - 宿主声明：`>=0.2.3-alpha.2 <0.4.0-0`（`engines.dsh`）
 - 运行环境：DSH Web 界面（`dsh web` 或 Desktop）
 
- 0.2.4 已实现下方列出的全部能力；仓库不承诺尚未实现的行为。
+ 0.2.5 已实现下方列出的全部能力；仓库不承诺尚未实现的行为。
 
- Version 0.2.4 implements everything listed below.
+ Version 0.2.5 implements everything listed below.
 
 ## 功能 / Features
 
@@ -89,6 +89,22 @@
 - **不会误删其他设备的会话**：只有本机曾经同步过、并且现在从本机消失的会话才会被当作“本地已删除”。仓库里由其他设备写入、而本机从未拥有过的会话，在备份时会保留其索引与压缩包（计入“保留其他设备备份”），即使删除方式选的是“同时删除远程”也不会删除。
 - **删除语义**：“保留仓库中的同一会话”只在本机记录删除，不删除 OneDrive 中的 zip 与索引条目，之后可用“还原时恢复本地已删除的会话”找回；“同时删除仓库中的同一会话”会在本机确认该会话已本地删除后，移除共享文件夹中的 zip 与索引条目，OneDrive 客户端随之同步删除。还原端的本地副本不会因为索引条目消失而被删除。
 
+#### 会话标题、置顶与排序（v0.2.5）
+
+**会话标题**：DSH 把标题作为日志事件 `session/title` 保存在每个会话自己的日志里，手动重命名会在日志末尾追加一条 `user` 来源的事件并固定标题，最新一条生效。插件打包的是完整原始日志，因此**标题和重命名已经随会话同步**，不需要额外开关：在 B 机还原后 DSH 仍会折叠出同一个最新标题；在 B 机重命名会改变日志内容，下次备份按“修改”增量重打该会话包，A 机还原后得到新名称。同步清单的 `manifest.title` 只读日志头部，对当前日志可能为空，不影响标题显示。这里说的是会话标题；工作区自身的名称与工作区顺序不在此功能的同步范围内。
+
+**置顶顺序、手动排序与排序模式**（默认开启，可在“同步范围与方式”里取消勾选“同步置顶顺序、手动排序与排序模式”）：
+
+- **数据来源**：置顶成员与顺序来自 Host 的 `workspace.json → global.pinnedSessionIds`（最近置顶的在最前）。侧栏的排序模式与手动位置来自本机 DSH 的浏览器视图状态 `dsh.workspace.view.v5`：`orderBy` 为 `updated`（最近更新，DSH 默认，按日志中最近用户提示或中途引导（steering）时间实时计算）或 `manual`；`sessionOrderByAccount` 按工作区保存手动顺序，另含未分组（键为空字符串）与平铺列表（`__flat_session_order__`）。这些视图状态不保存在 `.dsh` 中，也不会被 OneDrive 自动带来。
+- **共享快照**：协调器把上述状态规范化为可移植的 `preferences.json`，与索引放在同一元数据目录：Git 模式是 `.dsh-sync/preferences.json`（会随普通备份提交并推送），OneDrive 模式是 `dsh-sync/preferences.json`。内容包含 `orderBy`、`pinnedSessionIds`、`accounts.flat`、`accounts.ungrouped` 以及 `accounts.workspaces`。工作区账户以工作区路径的稳定哈希为键，并记录路径、显示名与该组的完整会话顺序（含隐藏的归档成员位置）。分组方式 `groupBy`、分组展开状态、归档显隐筛选项、工作区自身的重命名/拖拽顺序不在此快照内。
+- **备份如何取得视图**：点击“立即备份”时客户端把当前视图随请求交给宿主；插件启用后客户端还会约每 1.5 秒检查 `dsh.workspace.view.v5` 是否变化，有变化才上报到本机宿主镜像 `.dsh/session-manager-enhanced/preferences-mirror.json`；DSH 退出时的后台备份读取这个最后镜像，并用 Host 注册表中最新的 `pinnedSessionIds` 覆盖置顶部分（置顶操作不一定改写 localStorage）。首次没有取得视图时会提示“排序与置顶暂未备份”，不影响会话备份。
+- **增量**：快照哈希只覆盖排序模式、置顶顺序与各账户手动顺序，忽略时间戳、工作区显示名和绝对路径。语义未变时不重写 `preferences.json`；仅排序/置顶变化也会产生一次 Git 提交并推送，或在 OneDrive 中只更新这个小文件。
+- **还原置顶**：当引擎判定应采用远端快照时，宿主立即按 `pinnedSessionIds` 重排本机注册表的置顶：先取消当前置顶，再按远端列表从后往前调用 `pinSession`（DSH 的 `pinSession` 会插到最前）。未知、未还原或已归档的 id 会被跳过；本机已有置顶与远端完全一致时不写入。
+- **还原排序**：客户端把远端快照合并进本机 `dsh.workspace.view.v5`：`orderBy` 设为远端模式；若为 `updated` 则清空手动顺序（与 DSH 切换回“最近更新”的行为一致）；若为 `manual`，先把远端工作区映射到本机的工作区 UUID：路径完全相同的直接对应；备份中的工作区路径在本机不存在时（例如会话被还原到回退工作区）按会话成员归属匹配；多个远端工作区都落到同一个本机回退工作区时，按远端平铺顺序合并这些成员。未分组与平铺列表直接采用远端顺序。只替换排序模式与手动顺序，保留本机其他视图字段、分组设置及仅本机存在的账户。
+- **为何需要刷新界面**：DSH 的侧栏在其进程内已加载旧的视图 store，直接改 `localStorage` 不会热更新内存里的顺序。手动还原后页面会显示“排序与置顶已写入本机，刷新界面后生效”及 **刷新界面** 按钮；也可刷新/重开 DSH 窗口。置顶变更由 Host 实时推送到界面，通常无需刷新即可看到。启动自动还原的排序快照会写入 `.dsh/session-manager-enhanced/preferences-pending.json`，客户端每约 5 秒检查待应用快照，写入并确认后弹出同样的刷新提示。
+- **冲突保护**：每台机器的同步状态记录 `preferences.localHash`（上次同步时本机布局的哈希）和 `preferences.remoteHash`（上次同步时远端快照哈希）。本机布局未改、远端变了：采用远端。本机改过、远端未变：保留本机并报告“本机有尚未备份的修改”（`local-changed`）；此后备份本机即可发布。两边都改过：保留本机并报告冲突（`conflict`），不修改本机视图与置顶，下一次备份本机即用本机布局覆盖远端。远端快照哈希与已应用的一致则跳过。首次没有基线时采用远端快照。共用的 `preferences.json` 若损坏或 schema 不受支持，只在结果里报告已忽略，不会让会话还原失败。
+- **关闭选项**：取消勾选后，备份不再读写 `preferences.json`（也不会删除仓库里已有的快照），还原报告 `disabled` 并且不改本机排序与置顶；保存配置时清除待应用的偏好快照。旧版本配置没有该字段时按开启处理。
+
 #### 两种方式共用的选项
 
 - **立即备份**：扫描本地新增、修改、归档状态变化和已删除的会话，只为变化的会话重写压缩包；没有变化的文件不动。
@@ -96,7 +112,7 @@
 - **自动同步**：勾选后，DSH 关闭时由后台 CLI 执行一次备份；DSH 启动后自动执行一次还原。两种同步方式都支持；OneDrive 模式要求 OneDrive 客户端在后台正常运行并已完成文件夹同步。
 - **同步范围**：全部工作区，或只同步选定的工作区。范围外的会话不会被修改或删除。
 - **删除同步方式**：`保留远程副本`（本地删除后远端保留，还原时可选择是否恢复）或 `同时删除远程`。
-- **附加选项**：是否包含附件、缺失工作区的回退目录、还原时是否恢复本地已删除的会话。
+- **附加选项**：是否包含附件、缺失工作区的回退目录、还原时是否恢复本地已删除的会话、是否同步置顶顺序/手动排序/排序模式。
 
 令牌不会写进配置或索引；归档是属性变化，会触发该会话包更新。
 
@@ -156,9 +172,12 @@ dsh plugin add "<本目录绝对路径>"
 | `POST /api/session-manager-enhanced/sync/status` | 同步配置、当前同步方式、OneDrive 检测结果、仓库状态与上次结果 |
 | `POST /api/session-manager-enhanced/sync/save` | 保存同步配置（Git 令牌可选保存到系统凭据） |
 | `POST /api/session-manager-enhanced/sync/test` | 测试 Git 远端连接与认证，或检查 OneDrive 文件夹是否存在、可读写及索引状态 |
-| `POST /api/session-manager-enhanced/sync/backup` | 立即备份到当前配置的 Git 仓库或 OneDrive 文件夹 |
-| `POST /api/session-manager-enhanced/sync/restore` | 从当前配置的 Git 仓库或 OneDrive 文件夹立即还原 |
+| `POST /api/session-manager-enhanced/sync/backup` | 立即备份到当前配置的 Git 仓库或 OneDrive 文件夹；可带 `view` 上报当前界面视图并同时写入偏好快照 |
+| `POST /api/session-manager-enhanced/sync/restore` | 从当前配置的 Git 仓库或 OneDrive 文件夹立即还原；可带 `view` 刷新本机镜像，返回 `preferences.action` 及待应用的 `snapshot`，并应用远端置顶、写入待应用偏好 |
 | `POST /api/session-manager-enhanced/sync/onedrive/folders` | 只读列出检测到的 OneDrive 根目录，或其中的子文件夹（供同步页选择器使用，不能越出 OneDrive） |
+| `POST /api/session-manager-enhanced/sync/preferences/mirror` | 客户端上报 `dsh.workspace.view.v5` 视图，宿主结合注册表规范化为本机偏好镜像；仅带 `confirm:true` 表示刚应用了还原快照并确认本机基线 |
+| `POST /api/session-manager-enhanced/sync/preferences/pending` | 读取待客户端应用的远端排序与置顶快照（自动还原或手动还原留下） |
+| `POST /api/session-manager-enhanced/sync/preferences/ack` | 客户端应用后确认已消费待应用快照 |
 
 批量接口返回 `results`，逐项给出 `ok` 或 `error.code / error.message`。
 
@@ -176,8 +195,9 @@ lib/host.js            宿主端：会话定位、移动、归档、删除、导
 lib/archive.js         零依赖 zip / tar.gz 读写
 lib/log-format.js      DSH 会话日志格式：zstd 帧、header、编码/重写
 lib/sync.js            同步引擎：两种 provider（Git / OneDrive）、扫描、指纹、索引、备份/还原
+lib/preferences.js     视图偏好模型：从 dsh.workspace.view.v5 规范化排序/置顶快照、稳定哈希、防冲突基线
 lib/sync-cli.js        离线 CLI：DSH 退出后执行备份（两种同步方式通用）
-lib/client.js          客户端：侧栏入口、管理页、同步页、OneDrive 文件夹选择器、弹窗与右键菜单
+lib/client.js          客户端：侧栏入口、管理页、同步页、OneDrive 文件夹选择器、偏好镜像与还原应用、弹窗与右键菜单
 locale/{zh,en}.json    插件管理器显示的标题与描述
 icon.svg               插件图标
 assets/icon-180.png    目录卡片图标（位图）
@@ -188,16 +208,17 @@ docs/awesome-entry.yml 插件目录条目
 ## 开发 / Development
 
 ```sh
-npm run check   # 检查 host/client/sync/sync-cli/log-format 语法
+npm run check   # 检查 host/client/sync/preferences/sync-cli/log-format 语法
 npm test        # node --test test/
 ```
 
 测试覆盖：
 
-- `test/sync.test.mjs`：Git 方式备份/还原、推送重试、删除策略、连接测试。
-- `test/onedrive.test.mjs`：模拟两台机器共享一个 OneDrive 文件夹，验证 A → B 与 B → A 往返还原、跨路径指纹基线、未修改跳过、误删保护、缺失工作区与回退、路径校验、文件夹浏览、状态、离线 CLI 备份。
-- `test/client-sync.test.mjs`：在无浏览器的轻量渲染器中驱动真实同步页，验证切换 OneDrive、浏览并选择文件夹、测试连接、保存配置及非法路径校验。
-- `test/host-routes.test.mjs`：宿主会话路由、缓存清理，以及 OneDrive 文件夹浏览/状态/配置路由。
+- `test/sync.test.mjs`：Git 方式备份/还原、推送重试、删除策略、连接测试，以及 `preferences.json` 的提交、推送、仅偏好变化的提交与还原基线。
+- `test/onedrive.test.mjs`：模拟两台机器共享一个 OneDrive 文件夹，验证 A → B 与 B → A 往返还原、跨路径指纹基线、未修改跳过、误删保护、缺失工作区与回退、路径校验、文件夹浏览、状态、离线 CLI 备份；并验证自动标题、用户手动重命名、重命名触发增量备份及反向还原标题。
+- `test/preferences.test.mjs`：快照规范化/哈希稳定性、OneDrive 下置顶与手动排序及排序模式的双向同步、仅偏好变化不重写、本地修改保护、双方修改冲突保留本机、切回最近更新清空手动顺序、禁用开关、损坏快照容错、离线 CLI 使用镜像偏好。
+- `test/client-sync.test.mjs`：在无浏览器的轻量渲染器中驱动真实同步页，验证切换 OneDrive、浏览并选择文件夹、测试连接、保存配置、非法路径校验，以及还原时把远端偏好映射到本机工作区 UUID、保留本地无关视图字段、回写镜像确认基线、刷新提示与启动待应用快照。
+- `test/host-routes.test.mjs`：宿主会话路由、缓存清理、OneDrive 文件夹浏览/状态/配置路由，以及偏好镜像上报、备份/还原桥接、实时置顶重排、待应用确认流程。
 
 ## 限制 / Limits
 
@@ -213,6 +234,10 @@ npm test        # node --test test/
 - 运行中的会话不会进入备份；同一时间同一台机器只允许一个备份或还原任务。
 - Git 模式的本地目录是插件专用的 Git 工作树，请不要把其他项目文件放进该目录；OneDrive 仓库文件夹也应当是专用子文件夹，只存放本插件生成的 `workspaces` 与 `dsh-sync` 内容。
 - 不同设备上若同一会话的工作区路径不同，首次跨路径还原后再备份时会把该会话的包按本机路径重写一次（内容本身不变），之后恢复增量；这是日志头部 `cwd` 属于本机路径所致。
+- 偏好同步只覆盖排序模式、置顶顺序、各工作区/未分组/平铺列表的手动顺序。不包含分组方式（`groupBy`）、分组展开状态、归档显隐筛选、工作区自身名称与工作区拖拽顺序、最近访问会话等；这些仍保留各设备本地设置。会话标题与归档状态则继续随会话日志/包同步。
+- 手动排序保存在 DSH 渲染器的 `localStorage`（键 `dsh.workspace.view.v5`，Electron Desktop 的 LevelDB 位于用户数据目录的 `Local Storage/leveldb`），不是 DSH 的正式插件 API。插件按当前 DSH 0.3.x 的存储格式读写；DSH 未来若更换 key 或字段结构，需要在插件中适配。还原写入后必须刷新界面（或重开 DSH）才能让 DSH 侧栏重新加载新顺序；插件不会自动刷新正在使用的界面以免打断任务。置顶由 Host 注册表实时生效。
+- 自动备份（DSH 退出时的 CLI）使用最后一次成功上报的浏览器视图镜像；若在两次轮询间隔内改了顺序就立刻退出，极新的布局可能要到下一次备份才写入。手动“立即备份”总是随请求附带当时的实时视图，不受影响。
+- 布局冲突按“本机优先”处理：本机与仓库都改过时，还原保留本机并报告冲突，不尝试自动合并两个不同的手动顺序；下一次备份会用本机布局覆盖仓库快照。排序模式切回“最近更新”时，各设备 DSH 自身会丢弃手动位置，远端快照也会清空 `sessionOrderByAccount`。
 
 ## 许可 / License
 

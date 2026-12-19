@@ -360,3 +360,206 @@ test('client sync page: switch to OneDrive, browse a folder, test, save and vali
   assert.ok(toast, 'validation toast is shown')
   assert.match(textOf(toast), /专用子文件夹/)
 })
+
+test('client preferences: restore maps remote sort/pin layout to local workspaces, mirrors it back, and applies startup pending snapshots', async () => {
+  const source = await readFile(new URL('../lib/client.js', import.meta.url), 'utf8')
+  const mini = createMiniReact()
+  const listeners = { keydown: new Set() }
+  const intervals = []
+  const storageMap = new Map()
+  const initialView = {
+    groupBy: 'workspace',
+    orderBy: 'updated',
+    groupExpansion: { 'ws-local-a': true },
+    sessionOrderByAccount: { 'ws-local-c': ['s9'] },
+    archivedFilter: 'show',
+    customLocalField: 'keep-me',
+  }
+  storageMap.set('dsh.workspace.view.v5', JSON.stringify(initialView))
+  let reloaded = false
+  const windowStub = {
+    __ModuleLoader__: { load(definition) { windowStub.definition = definition } },
+    localStorage: {
+      get length() { return storageMap.size },
+      key(index) { return Array.from(storageMap.keys())[index] ?? null },
+      getItem(key) { return storageMap.has(key) ? storageMap.get(key) : null },
+      setItem(key, value) { storageMap.set(key, String(value)) },
+      removeItem(key) { storageMap.delete(key) },
+    },
+    addEventListener(type, fn) { if (listeners[type]) listeners[type].add(fn) },
+    removeEventListener(type, fn) { if (listeners[type]) listeners[type].delete(fn) },
+    setInterval(fn) { intervals.push(fn); return intervals.length },
+    clearInterval() {},
+    setTimeout() { return 1 },
+    clearTimeout() {},
+    location: { reload() { reloaded = true } },
+  }
+  const documentStub = {
+    getElementById() { return null },
+    createElement(tag) { return { tag, id: '', textContent: '', style: {}, setAttribute(name, value) { this[name] = value } } },
+    head: { appendChild() {} },
+    body: { appendChild() {}, removeChild() {} },
+  }
+
+  const remoteWorkspaceKey = 'a'.repeat(16)
+  const missingBetaKey = 'b'.repeat(16)
+  const missingGammaKey = 'c'.repeat(16)
+  const flatOrder = ['s2', 's1', 's6', 's5', 's4', 's3', 's7', 's8']
+  const manualSnapshot = {
+    schema: 1, kind: 'dsh-session-sync-preferences', orderBy: 'manual', pinnedSessionIds: ['s2', 's1'],
+    accounts: {
+      workspaces: {
+        [remoteWorkspaceKey]: { path: 'D:\\Local\\Alpha', title: 'Alpha on peer', sessionIds: ['s2', 's1'] },
+        [missingBetaKey]: { path: 'D:\\PeerOnly\\Beta', title: 'Beta', sessionIds: ['s4', 's3'] },
+        [missingGammaKey]: { path: 'D:\\PeerOnly\\Gamma', title: 'Gamma', sessionIds: ['s6', 's5'] },
+      },
+      ungrouped: ['s7', 's8'],
+      flat: flatOrder,
+    },
+    updatedAt: '2026-12-19T01:00:00.000Z',
+  }
+  const updatedSnapshot = {
+    schema: 1, kind: 'dsh-session-sync-preferences', orderBy: 'updated', pinnedSessionIds: ['s2'],
+    accounts: { workspaces: {}, ungrouped: [], flat: [] },
+    updatedAt: '2026-12-19T02:00:00.000Z',
+  }
+  const workspaces = [
+    { id: 'ws-local-a', title: 'Alpha', path: 'D:\\Local\\Alpha', sessionCount: 2 },
+    { id: 'ws-local-b', title: 'Fallback', path: 'D:\\Fallback', sessionCount: 4 },
+    { id: 'ws-local-c', title: 'Local only', path: 'D:\\LocalOnly', sessionCount: 0 },
+  ]
+  const sessions = [
+    { id: 's1', workspaceId: 'ws-local-a', title: 'One', cwd: 'D:\\Local\\Alpha', sizeBytes: 1, updatedAt: 1, archived: false, running: false },
+    { id: 's2', workspaceId: 'ws-local-a', title: 'Two', cwd: 'D:\\Local\\Alpha', sizeBytes: 1, updatedAt: 2, archived: false, running: false },
+    { id: 's3', workspaceId: 'ws-local-b', title: 'Three', cwd: 'D:\\Fallback', sizeBytes: 1, updatedAt: 3, archived: false, running: false },
+    { id: 's4', workspaceId: 'ws-local-b', title: 'Four', cwd: 'D:\\Fallback', sizeBytes: 1, updatedAt: 4, archived: false, running: false },
+    { id: 's5', workspaceId: 'ws-local-b', title: 'Five', cwd: 'D:\\Fallback', sizeBytes: 1, updatedAt: 5, archived: false, running: false },
+    { id: 's6', workspaceId: 'ws-local-b', title: 'Six', cwd: 'D:\\Fallback', sizeBytes: 1, updatedAt: 6, archived: false, running: false },
+  ]
+  const calls = []
+  const mirrorBodies = []
+  const mirrorRequests = []
+  let ackCount = 0
+  let pendingPayload = null
+  let restoreCalls = 0
+  const config = {
+    provider: 'onedrive', localDir: 'D:\\OneDrive\\Repo', remoteUrl: '', branch: 'main', authMode: 'credential',
+    deleteMode: 'keep', autoBackup: true, autoRestore: true, scope: 'all', workspacePaths: [], includeAttachments: true,
+    fallbackWorkspacePath: 'D:\\Fallback', restoreDeleted: false, syncPreferences: true,
+  }
+  const statusPayload = {
+    ok: true, config, configured: true, locked: false,
+    index: { updatedAt: '2026-12-19T01:00:00.000Z', sessions: 6 },
+    state: { lastBackup: '2026-12-19T01:00:00.000Z', lastRestore: null, pendingPush: false, deleted: 0 },
+    repo: { provider: 'onedrive', localDir: 'D:\\OneDrive\\Repo', root: 'D:\\OneDrive', exists: true, initialized: true },
+    oneDrive: { roots: ['D:\\OneDrive'], suggestedDir: 'D:\\OneDrive\\DSH-Session-Sync', currentRoot: 'D:\\OneDrive' },
+    preferences: { enabled: true, mirrored: true, orderBy: 'manual', pinned: 2, baseline: { synced: true, awaitingLocalHash: false, updatedAt: '2026-12-19T01:00:00.000Z' } },
+  }
+  const reply = (payload) => ({ ok: true, status: 200, async text() { return JSON.stringify(payload) } })
+  const fetchStub = async function (url, init) {
+    const path = String(url).slice('/api/session-manager-enhanced/'.length)
+    let body = {}
+    try { body = init && init.body ? JSON.parse(init.body) : {} } catch { body = {} }
+    calls.push({ path, body })
+    if (path === 'list') return reply({ ok: true, sessions, workspaces, version: '0.2.5', archivedSessionIds: [], cache: null })
+    if (path === 'sync/status') return reply(statusPayload)
+    if (path === 'sync/preferences/mirror') {
+      mirrorBodies.push(body.view)
+      mirrorRequests.push(body)
+      const raw = storageMap.get('dsh.workspace.view.v5')
+      const stored = raw ? JSON.parse(raw) : null
+      return reply({ ok: true, saved: true, confirmed: true, orderBy: stored ? stored.orderBy : 'updated', pinned: stored && stored.orderBy === 'manual' ? 2 : 1 })
+    }
+    if (path === 'sync/preferences/ack') { ackCount += 1; return reply({ ok: true }) }
+    if (path === 'sync/preferences/pending') return reply({ ok: true, preferences: pendingPayload })
+    if (path === 'sync/restore') {
+      restoreCalls += 1
+      return reply({
+        ok: true, provider: 'onedrive', counts: { imported: 0, updated: 0, archived: 0, skipped: 6, conflicts: 0, failed: 0, skippedRunning: 0 },
+        errors: [], conflicts: [], failed: [], repo: { provider: 'onedrive', localDir: 'D:\\OneDrive\\Repo' }, remoteSessions: 6,
+        preferences: { enabled: true, action: 'apply', orderBy: 'manual', pinned: 2, updatedAt: '2026-12-19T01:00:00.000Z', snapshot: manualSnapshot, pinnedApplication: { applied: true, changed: 3, pinned: 2 } },
+      })
+    }
+    return reply({ ok: false, error: { code: 'unexpected', message: 'Unexpected route ' + path } })
+  }
+  const sandbox = {
+    window: windowStub, document: documentStub, navigator: { language: 'zh-CN', userAgent: 'Windows NT 10.0' },
+    fetch: fetchStub, console, setTimeout, clearTimeout,
+  }
+  sandbox.globalThis = sandbox
+  vm.runInNewContext(source, sandbox, { filename: 'lib/client.js' })
+  const registered = new Map()
+  const plugin = windowStub.definition.factory((name) => {
+    if (name === 'react') return mini.React
+    if (name === 'react-dom') return { createPortal: (node) => node }
+    throw new Error('unexpected require: ' + name)
+  })
+  plugin.apply({
+    logger: { warn() {}, debug() {} },
+    effect(fn) { const dispose = fn(); return typeof dispose === 'function' ? dispose : () => {} },
+    get() { return undefined },
+    slots: { inject(name, factory) { factory() }, register(spec, component) { registered.set(spec.name, component); return () => {} } },
+    contextMenus: { register() { return () => {} } },
+  })
+  const Main = registered.get('main')
+  const Overlay = registered.get('shell.overlay')
+  mini.setRoots([() => mini.React.createElement(Main, null), () => mini.React.createElement(Overlay, null)])
+  mini.render()
+  const flush = async function () { for (let i = 0; i < 12; i += 1) await new Promise(resolve => setImmediate(resolve)) }
+  await flush()
+  const tree = () => mini.roots.tree
+  const nodes = (predicate) => allNodes(tree(), predicate)
+  const pageText = () => textOf(tree())
+  const button = (text) => nodes(node => node.tag === 'button' && textOf(node).includes(text))[0]
+  const click = async (node) => { assert.ok(node, 'clickable node exists'); node.props.onClick(); await flush() }
+
+  // Initial mirror upload happens on plugin activation and contains the seeded local view.
+  assert.ok(mirrorBodies.length >= 1)
+  assert.equal(mirrorBodies[0].orderBy, 'updated')
+  assert.equal(mirrorRequests[0].confirm, false, 'ordinary mirror polling never confirms a restore baseline')
+  await click(button('同步'))
+  assert.match(pageText(), /排序与置顶同步：开启（手动排序）/)
+  const prefLabel = nodes(node => node.tag === 'label' && textOf(node).includes('同步置顶顺序、手动排序与排序模式'))[0]
+  assert.ok(prefLabel, 'preference sync option is visible')
+  assert.equal(prefLabel.children.find(child => child.tag === 'input').props.checked, true)
+
+  // Restore: confirm, then the renderer maps the peer snapshot onto local workspaces.
+  await click(button('立即还原'))
+  await click(button('确认还原'))
+  assert.equal(restoreCalls, 1)
+  assert.equal(calls.filter(call => call.path === 'sync/restore')[0].body.view.orderBy, 'updated')
+  const restoredView = JSON.parse(storageMap.get('dsh.workspace.view.v5'))
+  assert.equal(restoredView.orderBy, 'manual')
+  // Unrelated local view choices and local-only accounts survive.
+  assert.equal(restoredView.groupBy, 'workspace')
+  assert.deepEqual(restoredView.groupExpansion, { 'ws-local-a': true })
+  assert.equal(restoredView.archivedFilter, 'show')
+  assert.equal(restoredView.customLocalField, 'keep-me')
+  assert.deepEqual(restoredView.sessionOrderByAccount['ws-local-c'], ['s9'])
+  // Exact path maps to ws-local-a; two peer-only workspaces merge into the fallback by flat order; ungrouped/flat are direct.
+  assert.deepEqual(restoredView.sessionOrderByAccount['ws-local-a'], ['s2', 's1'])
+  assert.deepEqual(restoredView.sessionOrderByAccount['ws-local-b'], ['s6', 's5', 's4', 's3'])
+  assert.deepEqual(restoredView.sessionOrderByAccount[''], ['s7', 's8'])
+  assert.deepEqual(restoredView.sessionOrderByAccount.__flat_session_order__, flatOrder)
+  assert.equal(ackCount, 1, 'pending snapshot acknowledged after applying it')
+  assert.equal(mirrorBodies[mirrorBodies.length - 1].orderBy, 'manual', 'applied layout is mirrored back to confirm the baseline')
+  assert.equal(mirrorRequests[mirrorRequests.length - 1].confirm, true, 'confirmation is explicit after applying the snapshot')
+  assert.match(pageText(), /排序与置顶已写入本机，刷新界面后生效/)
+  assert.match(pageText(), /排序与置顶：已还原为手动排序/)
+  await click(button('刷新界面'))
+  assert.equal(reloaded, true)
+
+  // Automatic sync: the host leaves a pending snapshot; the periodic bridge applies it and acks.
+  pendingPayload = updatedSnapshot
+  for (const tick of intervals) tick()
+  await flush()
+  const pendingView = JSON.parse(storageMap.get('dsh.workspace.view.v5'))
+  assert.equal(pendingView.orderBy, 'updated')
+  assert.deepEqual(pendingView.sessionOrderByAccount, {})
+  assert.equal(pendingView.archivedFilter, 'show')
+  assert.equal(pendingView.customLocalField, 'keep-me')
+  assert.equal(ackCount, 2)
+  assert.equal(mirrorBodies[mirrorBodies.length - 1].orderBy, 'updated')
+  assert.equal(mirrorRequests[mirrorRequests.length - 1].confirm, true)
+  assert.match(textOf(nodes(node => node.props && String(node.props.className || '').includes('dsme-toast-wrap'))[0]), /已从同步仓库还原排序与置顶/)
+})
