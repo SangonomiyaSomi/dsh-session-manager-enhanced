@@ -11,6 +11,8 @@ import {
   projectKey,
   sessionLogName,
 } from '../lib/host.js'
+import { workspaceKey } from '../lib/preferences.js'
+import { preferencesFile, readPendingPreferences, readPreferences, readPreferencesMirror } from '../lib/sync.js'
 
 const LOG_NAME = sessionLogName(4, 'zstd')
 
@@ -75,6 +77,7 @@ function makeHost(root, workspacePaths) {
     headers: new Map(),
     sessionPaths: new Map(),
     archivedSessionIds: [],
+    pinnedSessionIds: [],
     get(value) {
       if (this.entities.has(value)) return this.entities.get(value)
       for (const entity of this.entities.values()) if (entity.path === value) return entity
@@ -90,6 +93,12 @@ function makeHost(root, workspacePaths) {
     },
     async unarchiveSession(id) {
       this.archivedSessionIds = this.archivedSessionIds.filter(value => value !== id)
+    },
+    async pinSession(id) {
+      if (!this.pinnedSessionIds.includes(id)) this.pinnedSessionIds = [id, ...this.pinnedSessionIds]
+    },
+    async unpinSession(id) {
+      this.pinnedSessionIds = this.pinnedSessionIds.filter(value => value !== id)
     },
   }
   for (const path of workspacePaths) makeEntity(registry, path)
@@ -455,4 +464,118 @@ test('host exposes OneDrive folder browsing, status and OneDrive provider settin
   assert.equal(status.json.configured, true)
   assert.equal(status.json.config.provider, 'onedrive')
   assert.equal(status.json.state.pendingPush, false)
+})
+
+test('host bridges renderer view preferences to OneDrive and applies the remote pinned order on restore', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'dsme-pref-routes-'))
+  const workspace = join(root, 'workspace')
+  const oneDriveRoot = join(root, 'OneDrive')
+  const repo = join(oneDriveRoot, 'DSH-Session-Sync')
+  await mkdir(workspace, { recursive: true })
+  await mkdir(oneDriveRoot, { recursive: true })
+  const previousRoot = process.env.DSH_SYNC_ONEDRIVE_ROOT
+  process.env.DSH_SYNC_ONEDRIVE_ROOT = oneDriveRoot
+  t.after(async () => {
+    if (previousRoot === undefined) delete process.env.DSH_SYNC_ONEDRIVE_ROOT
+    else process.env.DSH_SYNC_ONEDRIVE_ROOT = previousRoot
+    await rm(root, { recursive: true, force: true })
+  })
+  const host = makeHost(root, [workspace])
+  await writeSession(root, { id: 's-one', version: 4, cwd: workspace, createdAt: 1, title: 'One' })
+  await writeSession(root, { id: 's-two', version: 4, cwd: workspace, createdAt: 2, title: 'Two' })
+  await mkdir(join(root, 'storages'), { recursive: true })
+  const workspaceId = 'ws-preferences'
+  await writeFile(join(root, 'storages', 'workspace.json'), JSON.stringify({
+    global: { archivedSessionIds: [], pinnedSessionIds: ['s-two', 's-one'] },
+    tables: { workspaces: { [workspaceId]: { id: workspaceId, path: workspace, title: 'Preferences WS', sessionIds: ['s-one', 's-two'] } } },
+  }, null, 2))
+  host.registry.pinnedSessionIds = ['s-two', 's-one']
+
+  const config = {
+    provider: 'onedrive', localDir: repo, branch: 'main', authMode: 'credential', deleteMode: 'keep',
+    autoBackup: false, autoRestore: false, scope: 'all', workspacePaths: [], includeAttachments: true,
+    fallbackWorkspacePath: '', restoreDeleted: false, syncPreferences: true,
+  }
+  const saved = await host.call('sync/save', { config })
+  assert.equal(saved.json.ok, true)
+  assert.equal(saved.json.config.syncPreferences, true)
+
+  const view = {
+    groupBy: 'workspace', orderBy: 'manual', groupExpansion: { [workspaceId]: true }, archivedFilter: 'default',
+    sessionOrderByAccount: { [workspaceId]: ['s-two', 's-one'], '': [], __flat_session_order__: ['s-two', 's-one'] },
+  }
+  // Invalid mirror payloads are rejected.
+  const invalidMirror = await host.call('sync/preferences/mirror', { view: 'not-an-object' })
+  assert.equal(invalidMirror.json.ok, false)
+  assert.equal(invalidMirror.json.error.code, 'preferences-invalid')
+
+  const mirrored = await host.call('sync/preferences/mirror', { view })
+  assert.equal(mirrored.status, 200)
+  assert.equal(mirrored.json.ok, true)
+  assert.equal(mirrored.json.saved, true)
+  assert.equal(mirrored.json.confirmed, false)
+  assert.equal(mirrored.json.orderBy, 'manual')
+  assert.equal(mirrored.json.pinned, 2)
+  const mirror = await readPreferencesMirror(process.env)
+  assert.equal(mirror.orderBy, 'manual')
+  assert.deepEqual(mirror.pinnedSessionIds, ['s-two', 's-one'])
+  assert.deepEqual(mirror.accounts.workspaces[workspaceKey(workspace)].sessionIds, ['s-two', 's-one'])
+  assert.deepEqual(mirror.accounts.flat, ['s-two', 's-one'])
+
+  const backup = await host.call('sync/backup', { view })
+  assert.equal(backup.status, 200)
+  assert.equal(backup.json.ok, true)
+  assert.equal(backup.json.preferences.synced, true)
+  assert.equal(backup.json.preferences.changed, true)
+  assert.equal(backup.json.preferences.orderBy, 'manual')
+  const shared = await readPreferences(repo, 'onedrive')
+  assert.equal(shared.orderBy, 'manual')
+  assert.deepEqual(shared.pinnedSessionIds, ['s-two', 's-one'])
+
+  const status = await host.call('sync/status', {})
+  assert.equal(status.json.preferences.enabled, true)
+  assert.equal(status.json.preferences.mirrored, true)
+  assert.equal(status.json.preferences.orderBy, 'manual')
+  assert.equal(status.json.preferences.pinned, 2)
+  assert.equal(status.json.preferences.baseline.synced, true)
+  assert.equal(status.json.preferences.baseline.awaitingLocalHash, false)
+
+  // Simulate the peer backing up a different layout (updated mode, one pin)
+  // while this device's mirror and baseline still describe the earlier backup.
+  const peerSnapshot = {
+    schema: 1, kind: 'dsh-session-sync-preferences', orderBy: 'updated', pinnedSessionIds: ['s-one'],
+    accounts: { workspaces: {}, ungrouped: [], flat: [] }, updatedAt: new Date(Date.now() + 1000).toISOString(),
+  }
+  await writeFile(preferencesFile(repo, 'onedrive'), JSON.stringify(peerSnapshot, null, 2) + '\n')
+
+  // The host keeps the local mirror untouched (the renderer will apply it),
+  // applies the remote pinned list to the live registry and queues pending prefs.
+  host.registry.pinnedSessionIds = ['s-two', 's-one']
+  const restored = await host.call('sync/restore', {})
+  assert.equal(restored.status, 200)
+  assert.equal(restored.json.ok, true)
+  assert.equal(restored.json.preferences.action, 'apply')
+  assert.equal(restored.json.preferences.snapshot.orderBy, 'updated')
+  assert.deepEqual(restored.json.preferences.pinnedApplication, { applied: true, changed: 3, pinned: 1 })
+  assert.deepEqual(host.registry.pinnedSessionIds, ['s-one'])
+  assert.equal((await readPreferencesMirror(process.env)).orderBy, 'manual', 'mirror stays the renderer’s old view until it applies the snapshot')
+
+  const pending = await host.call('sync/preferences/pending', {})
+  assert.equal(pending.json.ok, true)
+  assert.equal(pending.json.preferences.orderBy, 'updated')
+  assert.deepEqual(pending.json.preferences.pinnedSessionIds, ['s-one'])
+  const acked = await host.call('sync/preferences/ack', {})
+  assert.equal(acked.json.ok, true)
+  assert.equal(await readPendingPreferences(process.env), null)
+  assert.equal((await host.call('sync/preferences/pending', {})).json.preferences, null)
+
+  // The renderer applied the snapshot and explicitly confirms its new local baseline.
+  const appliedView = { ...view, orderBy: 'updated', sessionOrderByAccount: {} }
+  const confirmed = await host.call('sync/preferences/mirror', { view: appliedView, confirm: true })
+  assert.equal(confirmed.json.ok, true)
+  assert.equal(confirmed.json.confirmed, true)
+  const afterConfirm = await host.call('sync/status', {})
+  assert.equal(afterConfirm.json.preferences.orderBy, 'updated')
+  assert.equal(afterConfirm.json.preferences.baseline.awaitingLocalHash, false)
+  assert.equal(afterConfirm.json.preferences.baseline.synced, true)
 })

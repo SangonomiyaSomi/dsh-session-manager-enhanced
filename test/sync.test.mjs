@@ -1,20 +1,25 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
+import { existsSync } from 'node:fs'
 import { chmod, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { readArchive } from '../lib/archive.js'
 import { decodeLog, encodeLog, encodeSegment, projectKey } from '../lib/log-format.js'
+import { hashPreferences, workspaceKey } from '../lib/preferences.js'
 import {
   buildSessionPackage,
   configFile,
   indexFile,
+  preferencesFile,
   readIndex,
+  readPreferences,
   readState,
   runBackup,
   runRestore,
+  saveLocalPreferencesFromView,
   scanLocalSessions,
   stateFile,
   testConnection,
@@ -54,10 +59,10 @@ async function setup(objectFormat) {
   return { root, home, sessions, workspace, repo, remote, config }
 }
 
-async function writeRegistry(ctx, ids, archived = []) {
+async function writeRegistry(ctx, ids, archived = [], pinned = []) {
   await mkdir(join(ctx.home, 'storages'), { recursive: true })
   await writeFile(join(ctx.home, 'storages', 'workspace.json'), JSON.stringify({
-    global: { archivedSessionIds: archived },
+    global: { archivedSessionIds: archived, pinnedSessionIds: pinned },
     tables: { workspaces: { w1: { id: 'w1', path: ctx.workspace, title: 'WS', sessionIds: ids } } },
   }, null, 2))
 }
@@ -257,4 +262,67 @@ test('connection test reaches a local bare remote', async () => {
   const result = await testConnection(ctx.config)
   assert.equal(result.ok, true)
   assert.equal(result.found, false)
+})
+
+test('Git sync commits and pushes view preferences, including preference-only changes', async () => {
+  const ctx = await setup()
+  const id = 'session-pref'
+  await writeSession(ctx, id, 'with layout')
+  await writeRegistry(ctx, [id], [], ['session-pref'])
+  await writeConfig(ctx.config)
+  const manualView = {
+    groupBy: 'workspace', orderBy: 'manual', groupExpansion: { w1: true }, archivedFilter: 'default',
+    sessionOrderByAccount: { w1: ['session-pref'], '': [], __flat_session_order__: ['session-pref'] },
+  }
+  await saveLocalPreferencesFromView(manualView, process.env)
+
+  const first = await runBackup(ctx.config, options(ctx))
+  assert.equal(first.ok, true)
+  assert.equal(first.committed, true)
+  assert.equal(first.pushed, true)
+  assert.equal(first.preferences.synced, true)
+  assert.equal(first.preferences.changed, true)
+  assert.equal(existsSync(preferencesFile(ctx.repo, 'git')), true)
+  const localPrefs = await readPreferences(ctx.repo, 'git')
+  assert.equal(localPrefs.orderBy, 'manual')
+  assert.deepEqual(localPrefs.pinnedSessionIds, ['session-pref'])
+  assert.deepEqual(localPrefs.accounts.workspaces[workspaceKey(ctx.workspace)].sessionIds, ['session-pref'])
+  const pushedRaw = execFileSync('git', ['-C', ctx.remote, 'show', 'main:.dsh-sync/preferences.json'], { encoding: 'utf8' })
+  const pushed = JSON.parse(pushedRaw)
+  assert.equal(pushed.schema, 1)
+  assert.equal(pushed.kind, 'dsh-session-sync-preferences')
+  assert.equal(pushed.orderBy, 'manual')
+  assert.deepEqual(pushed.pinnedSessionIds, ['session-pref'])
+  const commitsAfterFirst = execFileSync('git', ['-C', ctx.repo, 'log', '--oneline'], { encoding: 'utf8' }).trim().split('\n').length
+  assert.equal((await readState(ctx.repo)).preferences.remoteHash, hashPreferences(localPrefs))
+
+  // Same view: nothing to commit or push.
+  const second = await runBackup(ctx.config, options(ctx))
+  assert.equal(second.counts.unchanged, 1)
+  assert.equal(second.preferences.changed, false)
+  assert.equal(second.committed, false)
+  assert.equal(second.pushed, false)
+  assert.equal(execFileSync('git', ['-C', ctx.repo, 'log', '--oneline'], { encoding: 'utf8' }).trim().split('\n').length, commitsAfterFirst)
+
+  // Switching back to Recently updated changes no session file, yet must be committed and pushed.
+  const updatedView = { ...manualView, orderBy: 'updated', sessionOrderByAccount: {} }
+  await saveLocalPreferencesFromView(updatedView, process.env)
+  const third = await runBackup(ctx.config, options(ctx))
+  assert.equal(third.ok, true)
+  assert.equal(third.counts.unchanged, 1)
+  assert.equal(third.preferences.changed, true)
+  assert.equal(third.preferences.orderBy, 'updated')
+  assert.equal(third.committed, true)
+  assert.equal(third.pushed, true)
+  assert.equal(execFileSync('git', ['-C', ctx.repo, 'log', '--oneline'], { encoding: 'utf8' }).trim().split('\n').length, commitsAfterFirst + 1)
+  const pushedUpdated = JSON.parse(execFileSync('git', ['-C', ctx.remote, 'show', 'main:.dsh-sync/preferences.json'], { encoding: 'utf8' }))
+  assert.equal(pushedUpdated.orderBy, 'updated')
+  assert.deepEqual(pushedUpdated.pinnedSessionIds, ['session-pref'])
+  assert.deepEqual(pushedUpdated.accounts.workspaces, {})
+  assert.deepEqual(pushedUpdated.accounts.flat, [])
+  const finalRemote = await readPreferences(ctx.repo, 'git')
+  const finalState = await readState(ctx.repo)
+  assert.equal(finalState.preferences.localHash, hashPreferences(finalRemote))
+  assert.equal(finalState.preferences.remoteHash, hashPreferences(finalRemote))
+  assert.equal(finalState.preferences.awaitingLocalHash, false)
 })
