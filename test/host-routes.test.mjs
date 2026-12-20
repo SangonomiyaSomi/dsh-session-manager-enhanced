@@ -591,6 +591,20 @@ test('host bridges renderer view preferences to OneDrive and applies the remote 
   assert.equal(afterConfirm.json.preferences.baseline.awaitingLocalHash, false)
   assert.equal(afterConfirm.json.preferences.baseline.synced, true)
 
+  // Upgrade/healing case: the renderer layout was already applied earlier,
+  // but the live registry lost its pins. The next restore reports `unchanged`
+  // for the layout yet still re-verifies and repairs the pinned membership.
+  host.registry.pinnedSessionIds = []
+  const healed = await host.call('sync/restore', {})
+  assert.equal(healed.status, 200)
+  assert.equal(healed.json.preferences.action, 'unchanged')
+  assert.deepEqual(healed.json.preferences.snapshot.pinnedSessionIds, ['s-one'])
+  assert.equal(healed.json.preferences.pinnedApplication.applied, true)
+  assert.equal(healed.json.preferences.pinnedApplication.pinned, 1)
+  assert.equal(healed.json.preferences.pinnedApplication.changed, 1)
+  assert.deepEqual(host.registry.pinnedSessionIds, ['s-one'])
+  assert.equal((await host.call('sync/preferences/pending', {})).json.preferences, null, 'unchanged layout does not requeue renderer work')
+
   // Another peer layout pins s-two, but this registry keeps refusing the pin.
   // The restore must report the failed pin instead of silently claiming success.
   const secondPeerSnapshot = {

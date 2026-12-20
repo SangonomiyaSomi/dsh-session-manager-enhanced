@@ -247,7 +247,8 @@ test('OneDrive: pinned order, manual order and sort mode sync both ways with loc
   // Nothing changed on either side -> no re-apply.
   const restoreB2 = await runRestore(cfgB, restoreOptions(B))
   assert.equal(restoreB2.preferences.action, 'unchanged')
-  assert.equal(restoreB2.preferences.snapshot, undefined)
+  assert.ok(restoreB2.preferences.snapshot, 'unchanged returns the snapshot so the host can re-verify live pins')
+  assert.deepEqual(restoreB2.preferences.snapshot.pinnedSessionIds, ['s2', 's1'])
 
   // ----- B edits its layout locally. Remote still equals B's baseline. -----
   await writeRegistry(B, { pinned: ['s3', 's1'] })
