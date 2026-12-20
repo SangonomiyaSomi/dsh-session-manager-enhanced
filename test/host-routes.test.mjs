@@ -78,6 +78,8 @@ function makeHost(root, workspacePaths) {
     sessionPaths: new Map(),
     archivedSessionIds: [],
     pinnedSessionIds: [],
+    pinFailuresRemaining: 0,
+    pinAlwaysFails: false,
     get(value) {
       if (this.entities.has(value)) return this.entities.get(value)
       for (const entity of this.entities.values()) if (entity.path === value) return entity
@@ -95,6 +97,11 @@ function makeHost(root, workspacePaths) {
       this.archivedSessionIds = this.archivedSessionIds.filter(value => value !== id)
     },
     async pinSession(id) {
+      if (this.pinAlwaysFails) throw new Error('simulated pin refusal')
+      if (this.pinFailuresRemaining > 0) {
+        this.pinFailuresRemaining -= 1
+        throw new Error('session is not indexed yet')
+      }
       if (!this.pinnedSessionIds.includes(id)) this.pinnedSessionIds = [id, ...this.pinnedSessionIds]
     },
     async unpinSession(id) {
@@ -551,12 +558,17 @@ test('host bridges renderer view preferences to OneDrive and applies the remote 
   // The host keeps the local mirror untouched (the renderer will apply it),
   // applies the remote pinned list to the live registry and queues pending prefs.
   host.registry.pinnedSessionIds = ['s-two', 's-one']
+  // Simulate the real-world race: a freshly restored session is not visible to
+  // the registry's first pin attempts, then becomes pinnable during the retries.
+  host.registry.pinFailuresRemaining = 2
   const restored = await host.call('sync/restore', {})
   assert.equal(restored.status, 200)
   assert.equal(restored.json.ok, true)
   assert.equal(restored.json.preferences.action, 'apply')
   assert.equal(restored.json.preferences.snapshot.orderBy, 'updated')
-  assert.deepEqual(restored.json.preferences.pinnedApplication, { applied: true, changed: 3, pinned: 1 })
+  assert.deepEqual(restored.json.preferences.pinnedApplication, {
+    applied: true, verified: true, partial: false, changed: 3, pinned: 1, pinnedSessionIds: ['s-one'], failures: [],
+  })
   assert.deepEqual(host.registry.pinnedSessionIds, ['s-one'])
   assert.equal((await readPreferencesMirror(process.env)).orderBy, 'manual', 'mirror stays the renderer’s old view until it applies the snapshot')
 
@@ -578,4 +590,26 @@ test('host bridges renderer view preferences to OneDrive and applies the remote 
   assert.equal(afterConfirm.json.preferences.orderBy, 'updated')
   assert.equal(afterConfirm.json.preferences.baseline.awaitingLocalHash, false)
   assert.equal(afterConfirm.json.preferences.baseline.synced, true)
+
+  // Another peer layout pins s-two, but this registry keeps refusing the pin.
+  // The restore must report the failed pin instead of silently claiming success.
+  const secondPeerSnapshot = {
+    schema: 1, kind: 'dsh-session-sync-preferences', orderBy: 'updated', pinnedSessionIds: ['s-two'],
+    accounts: { workspaces: {}, ungrouped: [], flat: [] }, updatedAt: new Date(Date.now() + 2000).toISOString(),
+  }
+  await writeFile(preferencesFile(repo, 'onedrive'), JSON.stringify(secondPeerSnapshot, null, 2) + '\n')
+  host.registry.pinAlwaysFails = true
+  const failedPin = await host.call('sync/restore', {})
+  assert.equal(failedPin.status, 200)
+  assert.equal(failedPin.json.preferences.action, 'apply')
+  assert.equal(failedPin.json.preferences.pinnedApplication.applied, false)
+  assert.equal(failedPin.json.preferences.pinnedApplication.verified, true)
+  assert.equal(failedPin.json.preferences.pinnedApplication.partial, false)
+  assert.equal(failedPin.json.preferences.pinnedApplication.pinned, 0)
+  assert.deepEqual(failedPin.json.preferences.pinnedApplication.failures.map(item => item.id), ['s-two'])
+  assert.match(failedPin.json.preferences.pinnedApplication.failures[0].message, /simulated pin refusal/)
+  assert.deepEqual(host.registry.pinnedSessionIds, [])
+  const logText = await readFile(join(root, 'session-manager-enhanced', 'sync.log'), 'utf8')
+  assert.match(logText, /restore pinned/)
+  assert.match(logText, /simulated pin refusal/)
 })

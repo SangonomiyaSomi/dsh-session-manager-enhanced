@@ -442,6 +442,7 @@ test('client preferences: restore maps remote sort/pin layout to local workspace
   let ackCount = 0
   let pendingPayload = null
   let restoreCalls = 0
+  let pinnedFailure = null
   const config = {
     provider: 'onedrive', localDir: 'D:\\OneDrive\\Repo', remoteUrl: '', branch: 'main', authMode: 'credential',
     deleteMode: 'keep', autoBackup: true, autoRestore: true, scope: 'all', workspacePaths: [], includeAttachments: true,
@@ -461,7 +462,7 @@ test('client preferences: restore maps remote sort/pin layout to local workspace
     let body = {}
     try { body = init && init.body ? JSON.parse(init.body) : {} } catch { body = {} }
     calls.push({ path, body })
-    if (path === 'list') return reply({ ok: true, sessions, workspaces, version: '0.2.5', archivedSessionIds: [], cache: null })
+    if (path === 'list') return reply({ ok: true, sessions, workspaces, version: '0.2.6', archivedSessionIds: [], cache: null })
     if (path === 'sync/status') return reply(statusPayload)
     if (path === 'sync/preferences/mirror') {
       mirrorBodies.push(body.view)
@@ -477,7 +478,7 @@ test('client preferences: restore maps remote sort/pin layout to local workspace
       return reply({
         ok: true, provider: 'onedrive', counts: { imported: 0, updated: 0, archived: 0, skipped: 6, conflicts: 0, failed: 0, skippedRunning: 0 },
         errors: [], conflicts: [], failed: [], repo: { provider: 'onedrive', localDir: 'D:\\OneDrive\\Repo' }, remoteSessions: 6,
-        preferences: { enabled: true, action: 'apply', orderBy: 'manual', pinned: 2, updatedAt: '2026-12-19T01:00:00.000Z', snapshot: manualSnapshot, pinnedApplication: { applied: true, changed: 3, pinned: 2 } },
+        preferences: { enabled: true, action: 'apply', orderBy: 'manual', pinned: 2, updatedAt: '2026-12-19T01:00:00.000Z', snapshot: manualSnapshot, pinnedApplication: pinnedFailure || { applied: true, verified: true, partial: false, changed: 3, pinned: 2, pinnedSessionIds: ['s2', 's1'], failures: [] } },
       })
     }
     return reply({ ok: false, error: { code: 'unexpected', message: 'Unexpected route ' + path } })
@@ -562,4 +563,15 @@ test('client preferences: restore maps remote sort/pin layout to local workspace
   assert.equal(mirrorBodies[mirrorBodies.length - 1].orderBy, 'updated')
   assert.equal(mirrorRequests[mirrorRequests.length - 1].confirm, true)
   assert.match(textOf(nodes(node => node.props && String(node.props.className || '').includes('dsme-toast-wrap'))[0]), /已从同步仓库还原排序与置顶/)
+
+  // If the host could not apply a restored pin, the renderer must surface a warning instead of claiming success.
+  pinnedFailure = { applied: false, verified: true, partial: false, changed: 1, pinned: 0, pinnedSessionIds: [], failures: [{ id: 's2', action: 'pin', message: 'session is not indexed yet' }] }
+  await click(button('立即还原'))
+  await click(button('确认还原'))
+  assert.match(pageText(), /排序与置顶：已还原为手动排序，但置顶未能应用到本机/)
+  assert.match(pageText(), /s2 — session is not indexed yet/)
+  const toastNode = nodes(node => node.props && String(node.props.className || '').includes('dsme-toast')).slice(-1)[0]
+  assert.ok(toastNode, 'toast exists')
+  assert.match(String(toastNode.props.className), /warn/)
+  assert.match(textOf(toastNode), /置顶未能应用到本机/)
 })

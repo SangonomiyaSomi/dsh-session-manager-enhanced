@@ -74,7 +74,8 @@ function header(id, cwd) {
 async function writeSession(ctx, id, body) {
   const dir = join(ctx.sessions, projectKey(ctx.workspace), encodeSegment(id))
   await mkdir(dir, { recursive: true })
-  const text = JSON.stringify(header(id, ctx.workspace)) + '\n' + JSON.stringify({ type: 'message', text: body }) + '\n'
+  const titleEvent = { type: 'session/title', seq: 2, time: 1797000000000, data: { title: String(body || id).trim(), messageSeqs: [], source: { kind: 'user' } } }
+  const text = JSON.stringify(header(id, ctx.workspace)) + '\n' + JSON.stringify({ type: 'message', text: body }) + '\n' + JSON.stringify(titleEvent) + '\n'
   await writeFile(join(dir, 'session.jsonl.zstd'), encodeLog(text, true))
   return dir
 }
@@ -254,7 +255,7 @@ test('scan and package keep the header frame and workspace grouping', async () =
   assert.ok(entries.some(entry => entry.name === 'session/session.jsonl.zstd'))
   assert.ok(entries.some(entry => entry.name === 'session/manifest.json'))
   const raw = await readFile(join(dir, 'session.jsonl.zstd'))
-  assert.equal(decodeLog(raw, true).split('\n').length, 3)
+  assert.equal(decodeLog(raw, true).split('\n').length, 4)
 })
 
 test('connection test reaches a local bare remote', async () => {

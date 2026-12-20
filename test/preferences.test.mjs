@@ -11,6 +11,7 @@ import {
   hashPreferences,
   normalizePreferences,
   preferencesFromView,
+  withoutPreferenceSessions,
   workspaceKey,
 } from '../lib/preferences.js'
 import {
@@ -165,6 +166,16 @@ test('portable preference snapshots map local workspace UUIDs to stable keys and
   assert.deepEqual(normalized.accounts.workspaces[key].sessionIds, ['b', 'a'])
   assert.deepEqual(normalized.accounts.ungrouped, ['u'])
   assert.deepEqual(normalized.accounts.flat, [])
+
+  // Invalid sessions are removed from pins and every manual-order account.
+  const cleaned = withoutPreferenceSessions(snapshot, ['s2', 's5'])
+  assert.deepEqual(cleaned.pinnedSessionIds, ['s4'])
+  assert.deepEqual(cleaned.accounts.workspaces[workspaceKey('D:/Work/Alpha')].sessionIds, ['s1'])
+  assert.deepEqual(cleaned.accounts.workspaces[workspaceKey('D:/Work/Beta')].sessionIds, ['s4', 's3'])
+  assert.deepEqual(cleaned.accounts.ungrouped, [])
+  assert.deepEqual(cleaned.accounts.flat, ['s1', 's4', 's3'])
+  assert.equal(cleaned.updatedAt, snapshot.updatedAt)
+  assert.equal(hashPreferences(cleaned), hashPreferences(withoutPreferenceSessions(snapshot, ['s2', 's5'])))
 })
 
 test('OneDrive: pinned order, manual order and sort mode sync both ways with local-change and conflict protection', async (t) => {

@@ -8,16 +8,21 @@ import { readArchive } from '../lib/archive.js'
 import { main as cliMain } from '../lib/sync-cli.js'
 import { decodeLog, encodeLog, encodeSegment, projectKey } from '../lib/log-format.js'
 import {
+  buildSessionPackage,
   configFile,
   indexFile,
   listOneDriveFolders,
   normalizeConfig,
   oneDriveRoots,
+  preferencesFile,
   readConfig,
   readIndex,
+  readPreferences,
   readState,
   runBackup,
   runRestore,
+  saveLocalPreferencesFromView,
+  scanLocalSessions,
   syncStatus,
   testConnection,
   writeConfig,
@@ -91,10 +96,10 @@ async function readRegistry(machine) {
   return JSON.parse(await readFile(join(machine.home, 'storages', 'workspace.json'), 'utf8'))
 }
 
-async function writeRegistry(machine, ids, archived = []) {
+async function writeRegistry(machine, ids, archived = [], pinned = []) {
   await mkdir(join(machine.home, 'storages'), { recursive: true })
   await writeFile(join(machine.home, 'storages', 'workspace.json'), JSON.stringify({
-    global: { archivedSessionIds: archived },
+    global: { archivedSessionIds: archived, pinnedSessionIds: pinned },
     tables: { workspaces: { w1: { id: 'w1', path: machine.workspace, title: 'WS ' + machine.name, sessionIds: ids } } },
   }, null, 2))
 }
@@ -106,7 +111,8 @@ function header(id, cwd) {
 async function writeSession(machine, id, body) {
   const dir = join(machine.sessions, projectKey(machine.workspace), encodeSegment(id))
   await mkdir(dir, { recursive: true })
-  const text = JSON.stringify(header(id, machine.workspace)) + '\n' + JSON.stringify({ type: 'message', text: body }) + '\n'
+  const titleEvent = { type: 'session/title', seq: 2, time: 1797000000000, data: { title: String(body || id).trim(), messageSeqs: [], source: { kind: 'user' } } }
+  const text = JSON.stringify(header(id, machine.workspace)) + '\n' + JSON.stringify({ type: 'message', text: body }) + '\n' + JSON.stringify(titleEvent) + '\n'
   await writeFile(join(dir, 'session.jsonl.zstd'), encodeLog(text, true))
   return dir
 }
@@ -432,6 +438,129 @@ test('OneDrive: session titles travel inside the log across devices and renames 
     { title: '在 B 机重命名', kind: 'user' },
   ])
   assert.match(await localLogText(A, 'session-title'), /hello/)
+})
+
+test('OneDrive: untitled sessions are never backed up, legacy untitled backups are ignored on restore and purged on backup', async (t) => {
+  const { repo, A, B } = await setupCloud(t)
+  const cfgA = oneDriveConfig(repo, { fallbackWorkspacePath: A.workspace })
+  const cfgB = oneDriveConfig(repo, { fallbackWorkspacePath: B.workspace })
+
+  // One real titled session plus two invalid ones: no title event at all, and a blank title event.
+  await writeSession(A, 'session-valid', 'Valid title')
+  await writeTitledSession(A, 'session-blank', ['provisional blank session'], [])
+  await writeTitledSession(A, 'session-empty-title', ['draft'], ['   '])
+  await writeRegistry(A, ['session-valid', 'session-blank', 'session-empty-title'], [], ['session-blank', 'session-valid'])
+  const mirror = await saveLocalPreferencesFromView({
+    groupBy: 'workspace', orderBy: 'manual', groupExpansion: {}, archivedFilter: 'default',
+    sessionOrderByAccount: {
+      w1: ['session-blank', 'session-valid', 'session-empty-title'],
+      '': ['session-blank'],
+      __flat_session_order__: ['session-blank', 'session-valid', 'session-empty-title'],
+    },
+  }, A.env)
+  assert.deepEqual(mirror.snapshot.pinnedSessionIds, ['session-blank', 'session-valid'], 'the raw mirror still contains the provisional placeholder')
+
+  const first = await runBackup(cfgA, backupOptions(A))
+  assert.equal(first.ok, true)
+  assert.equal(first.counts.added, 1)
+  assert.equal(first.counts.unchanged, 0)
+  assert.equal(first.counts.untitledExcluded, 2)
+  assert.equal(first.counts.removedUntitled, 0)
+  assert.equal(first.preferences.synced, true)
+  assert.equal(first.preferences.changed, true)
+  assert.equal(first.preferences.pinned, 1)
+  let index = await readIndex(repo, 'onedrive')
+  assert.deepEqual(Object.keys(index.sessions), ['session-valid'])
+  assert.equal(index.sessions['session-valid'].titled, true)
+  assert.equal(index.sessions['session-valid'].title, 'Valid title')
+  const validDir = join(repo, 'workspaces', index.sessions['session-valid'].workspaceKey, 'sessions')
+  assert.deepEqual((await readdir(validDir)).sort(), ['session-valid.zip'])
+  const packaged = readArchive(await readFile(join(validDir, 'session-valid.zip')))
+  const manifest = JSON.parse(packaged.find(entry => entry.name === 'session/manifest.json').data.toString('utf8'))
+  assert.equal(manifest.title, 'Valid title')
+  assert.equal(packaged.find(entry => entry.name === 'session/session.jsonl.zstd') !== undefined, true)
+
+  // The shared preference snapshot drops untitled ids from pins, ungrouped, flat and workspace orders.
+  let shared = await readPreferences(repo, 'onedrive')
+  assert.deepEqual(shared.pinnedSessionIds, ['session-valid'])
+  assert.deepEqual(shared.accounts.workspaces[Object.keys(shared.accounts.workspaces)[0]].sessionIds, ['session-valid'])
+  assert.deepEqual(shared.accounts.ungrouped, [])
+  assert.deepEqual(shared.accounts.flat, ['session-valid'])
+
+  // Unchanged titled content is still incremental; the raw baseline including
+  // the current placeholder does not look like a local layout change.
+  const rawPreferencesBefore = await readFile(preferencesFile(repo, 'onedrive'), 'utf8')
+  const second = await runBackup(cfgA, backupOptions(A))
+  assert.equal(second.counts.unchanged, 1)
+  assert.equal(second.counts.untitledExcluded, 2)
+  assert.equal(second.counts.removedUntitled, 0)
+  assert.equal(second.preferences.changed, false)
+  assert.equal(await readFile(preferencesFile(repo, 'onedrive'), 'utf8'), rawPreferencesBefore)
+  const restoreA = await runRestore(cfgA, restoreOptions(A))
+  assert.equal(restoreA.preferences.action, 'unchanged')
+
+  // Simulate a repository written by v0.2.5: the two untitled sessions were
+  // archived there and referenced by the index/preferences.
+  const scan = await scanLocalSessions({ sessionsRoot: A.sessions, dshHome: A.home, env: A.env })
+  const invalidIds = ['session-blank', 'session-empty-title']
+  const legacySessions = { ...index.sessions }
+  for (const id of invalidIds) {
+    const session = scan.sessions.find(item => item.id === id)
+    assert.equal(session.titled, false)
+    const pkg = await buildSessionPackage(session, { dshHome: A.home, env: A.env })
+    await writeFile(join(validDir, id + '.zip'), pkg.data)
+    legacySessions[id] = {
+      workspacePath: index.sessions['session-valid'].workspacePath,
+      workspaceTitle: index.sessions['session-valid'].workspaceTitle,
+      workspaceKey: index.sessions['session-valid'].workspaceKey,
+      archivePath: 'workspaces/' + index.sessions['session-valid'].workspaceKey + '/sessions/' + id + '.zip',
+      hash: session.hash,
+      archived: false,
+      sizeBytes: pkg.data.length,
+      attachments: false,
+      updatedAt: index.updatedAt,
+    }
+  }
+  await writeFile(indexFile(repo, 'onedrive'), JSON.stringify({ schema: 1, updatedAt: index.updatedAt, sessions: legacySessions }, null, 2) + '\n')
+  await writeFile(preferencesFile(repo, 'onedrive'), JSON.stringify(mirror.snapshot, null, 2) + '\n')
+  assert.equal(existsSync(join(validDir, 'session-blank.zip')), true)
+
+  // A fresh device restoring that legacy repository ignores both untitled
+  // entries (inspecting legacy archives) and imports only the titled session.
+  await writeRegistry(B, [])
+  const restoredB = await runRestore(cfgB, restoreOptions(B))
+  assert.equal(restoredB.ok, true, JSON.stringify(restoredB.failed))
+  assert.equal(restoredB.counts.imported, 1)
+  assert.equal(restoredB.counts.failed, 0)
+  assert.equal(restoredB.counts.untitledExcluded, 2)
+  assert.equal(await findSessionDir(B, 'session-blank'), null)
+  assert.equal(await findSessionDir(B, 'session-empty-title'), null)
+  assert.match(await localLogText(B, 'session-valid'), /Valid title/)
+  assert.equal(restoredB.preferences.action, 'apply')
+  assert.deepEqual(restoredB.preferences.snapshot.pinnedSessionIds, ['session-valid'])
+  assert.deepEqual(restoredB.preferences.snapshot.accounts.flat, ['session-valid'])
+  assert.deepEqual(restoredB.preferences.snapshot.accounts.ungrouped, [])
+  assert.deepEqual(restoredB.preferences.snapshot.accounts.workspaces[Object.keys(restoredB.preferences.snapshot.accounts.workspaces)[0]].sessionIds, ['session-valid'])
+
+  // The next backup from the originating device purges the old invalid
+  // archives and index entries even with deleteMode=keep, and rewrites the
+  // unfiltered legacy preference snapshot into its clean form.
+  const cleanup = await runBackup(cfgA, backupOptions(A))
+  assert.equal(cleanup.ok, true)
+  assert.equal(cleanup.counts.unchanged, 1)
+  assert.equal(cleanup.counts.kept, 0)
+  assert.equal(cleanup.counts.removedUntitled, 2)
+  assert.equal(cleanup.counts.untitledExcluded, 2)
+  assert.equal(cleanup.preferences.changed, true)
+  assert.equal(cleanup.preferences.pinned, 1)
+  index = await readIndex(repo, 'onedrive')
+  assert.deepEqual(Object.keys(index.sessions), ['session-valid'])
+  for (const id of invalidIds) assert.equal(existsSync(join(validDir, id + '.zip')), false)
+  shared = await readPreferences(repo, 'onedrive')
+  assert.deepEqual(shared.pinnedSessionIds, ['session-valid'])
+  assert.deepEqual(shared.accounts.flat, ['session-valid'])
+  assert.deepEqual(shared.accounts.ungrouped, [])
+  assert.deepEqual(shared.accounts.workspaces[Object.keys(shared.accounts.workspaces)[0]].sessionIds, ['session-valid'])
 })
 
 test('OneDrive: a peer backup keeps sessions this device never synced (even in delete mode)', async (t) => {
