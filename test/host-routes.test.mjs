@@ -612,10 +612,17 @@ test('host bridges renderer view preferences to OneDrive and applies the remote 
     accounts: { workspaces: {}, ungrouped: [], flat: [] }, updatedAt: new Date(Date.now() + 2000).toISOString(),
   }
   await writeFile(preferencesFile(repo, 'onedrive'), JSON.stringify(secondPeerSnapshot, null, 2) + '\n')
+  // This device also has local layout edits since its baseline (dirty manual layout).
+  const dirtyView = { ...appliedView, orderBy: 'manual', sessionOrderByAccount: { [workspaceId]: ['s-one', 's-two'], '': [], __flat_session_order__: ['s-one', 's-two'] } }
+  const dirtyMirror = await host.call('sync/preferences/mirror', { view: dirtyView })
+  assert.equal(dirtyMirror.json.confirmed, false)
   host.registry.pinAlwaysFails = true
-  const failedPin = await host.call('sync/restore', {})
+  // The manual restore route passes forcePreferences through the engine.
+  const failedPin = await host.call('sync/restore', { forcePreferences: true, view: dirtyView })
   assert.equal(failedPin.status, 200)
   assert.equal(failedPin.json.preferences.action, 'apply')
+  assert.equal(failedPin.json.preferences.forced, true)
+  assert.equal(failedPin.json.preferences.overrode, 'conflict')
   assert.equal(failedPin.json.preferences.pinnedApplication.applied, false)
   assert.equal(failedPin.json.preferences.pinnedApplication.verified, true)
   assert.equal(failedPin.json.preferences.pinnedApplication.partial, false)

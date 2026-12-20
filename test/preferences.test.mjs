@@ -355,6 +355,64 @@ test('OneDrive: switching sort back to recently updated syncs the mode and clear
   assert.deepEqual(applied.preferences.snapshot.accounts.flat, [])
 })
 
+test('OneDrive: an explicit manual restore adopts the repository layout and pins even after a layout conflict', async (t) => {
+  const { repo, A, B } = await setupCloud(t)
+  const cfgA = configFor(repo)
+  const cfgB = configFor(repo)
+  await writeConfig(cfgA, configFile(A.env), A.env)
+  await writeConfig(cfgB, configFile(B.env), B.env)
+
+  // Source B publishes the first layout (manual, pinned s2).
+  await writeRegistry(B, { pinned: ['s2'] })
+  await saveLocalPreferencesFromView(viewFor(B, { workspaceOrder: ['s2', 's1', 's3'], flat: ['s2', 's1', 's3'] }), B.env)
+  await runBackup(cfgB, backupOptions(B))
+
+  // A restores initially and confirms its baseline.
+  await writeRegistry(A, { pinned: [] })
+  await saveLocalPreferencesFromView(viewFor(A, { orderBy: 'updated' }), A.env)
+  const initial = await runRestore(cfgA, restoreOptions(A))
+  assert.equal(initial.preferences.action, 'apply')
+  await writeRegistry(A, { pinned: ['s2'] })
+  const confirmed = await saveLocalPreferencesFromView(viewFor(A, { workspaceOrder: ['s2', 's1', 's3'], flat: ['s2', 's1', 's3'] }), A.env, { confirm: true })
+  assert.equal(confirmed.confirmed, true)
+  const baselineState = await readState(repo, A.env)
+  assert.equal(baselineState.preferences.awaitingLocalHash, false)
+
+  // A edits its local layout (for example after deleting sessions / un-pinning),
+  // while B publishes a newer layout with different pins.
+  await writeRegistry(A, { pinned: [] })
+  await saveLocalPreferencesFromView(viewFor(A, { workspaceOrder: ['s1', 's3'], flat: ['s1', 's3'] }), A.env)
+  await writeRegistry(B, { pinned: ['s3', 's1'] })
+  await saveLocalPreferencesFromView(viewFor(B, { workspaceOrder: ['s1', 's3', 's2'], ungrouped: ['s3'], flat: ['s1', 's3', 's2'] }), B.env)
+  await runBackup(cfgB, backupOptions(B))
+
+  // Automatic/protective restore keeps local dirty layout and reports conflict.
+  const protective = await runRestore(cfgA, restoreOptions(A))
+  assert.equal(protective.preferences.action, 'conflict')
+  assert.equal(protective.preferences.snapshot, undefined)
+  assert.equal((await readState(repo, A.env)).preferences.awaitingLocalHash, false)
+
+  // Manual restore from the sync page sets forcePreferences: repository wins.
+  const forced = await runRestore(cfgA, { ...restoreOptions(A), forcePreferences: true })
+  assert.equal(forced.preferences.action, 'apply')
+  assert.equal(forced.preferences.forced, true)
+  assert.equal(forced.preferences.overrode, 'conflict')
+  assert.equal(forced.preferences.snapshot.orderBy, 'manual')
+  assert.deepEqual(forced.preferences.snapshot.pinnedSessionIds, ['s3', 's1'])
+  assert.deepEqual(forced.preferences.snapshot.accounts.workspaces[workspaceKey(B.workspace)].sessionIds, ['s1', 's3', 's2'])
+  const awaiting = await readState(repo, A.env)
+  assert.equal(awaiting.preferences.awaitingLocalHash, true)
+  assert.equal(awaiting.preferences.remoteHash, hashPreferences(forced.preferences.snapshot))
+
+  // The renderer applies it and confirms; the following protective restore is unchanged.
+  await writeRegistry(A, { pinned: ['s3', 's1'] })
+  const applied = await saveLocalPreferencesFromView(viewFor(A, { workspaceOrder: ['s1', 's3', 's2'], ungrouped: ['s3'], flat: ['s1', 's3', 's2'] }), A.env, { confirm: true })
+  assert.equal(applied.confirmed, true)
+  const stable = await runRestore(cfgA, restoreOptions(A))
+  assert.equal(stable.preferences.action, 'unchanged')
+  assert.deepEqual(stable.preferences.snapshot.pinnedSessionIds, ['s3', 's1'])
+})
+
 test('OneDrive: disabled preference sync neither writes nor reads shared layout snapshots', async (t) => {
   const { repo, A, B } = await setupCloud(t)
   const cfgA = configFor(repo, { syncPreferences: false })

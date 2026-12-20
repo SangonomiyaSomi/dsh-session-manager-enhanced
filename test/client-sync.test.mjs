@@ -478,7 +478,7 @@ test('client preferences: restore maps remote sort/pin layout to local workspace
       return reply({
         ok: true, provider: 'onedrive', counts: { imported: 0, updated: 0, archived: 0, skipped: 6, conflicts: 0, failed: 0, skippedRunning: 0 },
         errors: [], conflicts: [], failed: [], repo: { provider: 'onedrive', localDir: 'D:\\OneDrive\\Repo' }, remoteSessions: 6,
-        preferences: { enabled: true, action: 'apply', orderBy: 'manual', pinned: 2, updatedAt: '2026-12-19T01:00:00.000Z', snapshot: manualSnapshot, pinnedApplication: pinnedFailure || { applied: true, verified: true, partial: false, changed: 3, pinned: 2, pinnedSessionIds: ['s2', 's1'], failures: [] } },
+        preferences: { enabled: true, action: 'apply', forced: true, overrode: 'conflict', orderBy: 'manual', pinned: 2, updatedAt: '2026-12-19T01:00:00.000Z', snapshot: manualSnapshot, pinnedApplication: pinnedFailure || { applied: true, verified: true, partial: false, changed: 3, pinned: 2, pinnedSessionIds: ['s2', 's1'], failures: [] } },
       })
     }
     return reply({ ok: false, error: { code: 'unexpected', message: 'Unexpected route ' + path } })
@@ -529,6 +529,7 @@ test('client preferences: restore maps remote sort/pin layout to local workspace
   await click(button('确认还原'))
   assert.equal(restoreCalls, 1)
   assert.equal(calls.filter(call => call.path === 'sync/restore')[0].body.view.orderBy, 'updated')
+  assert.equal(calls.filter(call => call.path === 'sync/restore')[0].body.forcePreferences, true, 'manual restore explicitly asks the host to adopt the repository layout')
   const restoredView = JSON.parse(storageMap.get('dsh.workspace.view.v5'))
   assert.equal(restoredView.orderBy, 'manual')
   // Unrelated local view choices and local-only accounts survive.
@@ -547,6 +548,7 @@ test('client preferences: restore maps remote sort/pin layout to local workspace
   assert.equal(mirrorRequests[mirrorRequests.length - 1].confirm, true, 'confirmation is explicit after applying the snapshot')
   assert.match(pageText(), /排序与置顶已写入本机，刷新界面后生效/)
   assert.match(pageText(), /排序与置顶：已还原为手动排序/)
+  assert.match(pageText(), /仓库快照已覆盖本机未备份的布局修改/)
   await click(button('刷新界面'))
   assert.equal(reloaded, true)
 
