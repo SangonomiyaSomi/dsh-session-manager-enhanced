@@ -48,6 +48,7 @@
     "docs",
     "icon.svg",
     "assets",
+    "screenshots.json",
     "README.md",
     "LICENSE"
   ],

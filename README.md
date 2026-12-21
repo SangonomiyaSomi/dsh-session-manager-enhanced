@@ -6,6 +6,30 @@
 
 ---
 
+## 功能截图 / Screenshots
+
+以下截图来自隔离的演示环境，仅用于功能展示。会话、草稿和目录名均为虚构示例，不对应任何真实用户数据。
+
+These screenshots show an isolated demo environment. Every session, draft and folder name is fictional and contains no real user data.
+
+### 会话总览与批量管理 / Session overview and bulk actions
+
+集中查看各工作区的会话；选中两行后，可批量移动、归档、取消归档、导出或删除。
+
+![会话管理增强版：会话总览，两个虚构会话已选中，批量操作按钮可用](assets/screenshots/sessions.png)
+
+### 草稿救援 / Draft rescue
+
+找回浏览器中尚未发送的输入框草稿，包括原会话已不存在的孤立草稿；可重新打开、恢复为新会话、复制或删除。
+
+![会话管理增强版：草稿救援页，显示两条关联会话草稿和一条孤立草稿及恢复按钮](assets/screenshots/draft-rescue.png)
+
+### OneDrive 同步 / OneDrive sync
+
+在同步页选择 OneDrive 内的专用子文件夹作为仓库，无需填写 Git 远端或令牌；A、B 机选择同一个 OneDrive 仓库文件夹即可备份和还原。
+
+![会话管理增强版：OneDrive 同步设置，显示演示仓库路径、同步范围、自动同步选项及就绪状态](assets/screenshots/onedrive-sync.png)
+
 ## 状态 / Status
 
 - 当前版本：`0.2.8`
