@@ -1,52 +1,38 @@
 # dsh-session-manager-enhanced
 
-**DSH Web 的会话管理增强版。** 把所有工作区的会话集中到一处，批量移动、归档、删除、导出与导入，救援会话输入框里还没发出去的草稿，并支持手动或自动同步到自己的 Git 仓库或 OneDrive 文件夹；会话标题随日志同步，置顶顺序、手动排序与排序模式也可以一并同步。
-
-**An enhanced session manager for the DSH Web UI.** Manage every session across workspaces in one place: move, archive, delete, export and import in bulk, rescue composer drafts that were never sent, and sync sessions to your own Git repository or a OneDrive folder, manually or automatically. Session titles travel with their logs; pinned order, manual order and the sort mode can be synced too.
+用于 DeepSeek Harness 的增强版会话管理插件。把所有工作区的会话集中到一处，批量移动、归档、删除、导出与导入，救援会话输入框里还没发出去的草稿，并支持手动或自动同步到自己的 Git 仓库或 OneDrive 文件夹；会话标题随日志同步，置顶顺序、手动排序与排序模式也可以一并同步。
 
 ---
 
-## 功能截图 / Screenshots
+## 功能截图
 
 以下截图来自隔离的演示环境，仅用于功能展示。会话、草稿和目录名均为虚构示例，不对应任何真实用户数据。
 
-These screenshots show an isolated demo environment. Every session, draft and folder name is fictional and contains no real user data.
-
-### 会话总览与批量管理 / Session overview and bulk actions
+### 会话总览与批量管理
 
 集中查看各工作区的会话；选中两行后，可批量移动、归档、取消归档、导出或删除。
 
 ![会话管理增强版：会话总览，两个虚构会话已选中，批量操作按钮可用](assets/screenshots/sessions.png)
 
-### 草稿救援 / Draft rescue
+### 草稿救援
 
 找回浏览器中尚未发送的输入框草稿，包括原会话已不存在的孤立草稿；可重新打开、恢复为新会话、复制或删除。
 
 ![会话管理增强版：草稿救援页，显示两条关联会话草稿和一条孤立草稿及恢复按钮](assets/screenshots/draft-rescue.png)
 
-### OneDrive 同步 / OneDrive sync
+### OneDrive 同步
 
 在同步页选择 OneDrive 内的专用子文件夹作为仓库，无需填写 Git 远端或令牌；A、B 机选择同一个 OneDrive 仓库文件夹即可备份和还原。
 
 ![会话管理增强版：OneDrive 同步设置，显示演示仓库路径、同步范围、自动同步选项及就绪状态](assets/screenshots/onedrive-sync.png)
 
-## 状态 / Status
+## 功能
 
-- 当前版本：`0.2.8`
-- 宿主声明：`>=0.2.3-alpha.2 <0.4.0-0`（`engines.dsh`）
-- 运行环境：DSH Web 界面（`dsh web` 或 Desktop）
-
- 0.2.8 已实现下方列出的全部能力；仓库不承诺尚未实现的行为。
-
- Version 0.2.8 implements everything listed below.
-
-## 功能 / Features
-
-### 侧栏固定入口 / Pinned sidebar entry
+### 侧栏固定入口
 
 左侧栏底部固定一个图标入口，点开即进入管理页，不随当前会话变化。
 
-### 会话页 / Sessions
+### 会话页
 
 - 跨工作区列出所有会话，显示标题、所属工作区、大小与创建时间。
 - **无标题会话**显示为“无标题会话 · 会话 ID 后 8 位”，不再被藏起来。
@@ -61,12 +47,12 @@ These screenshots show an isolated demo environment. Every session, draft and fo
 - 双击一行打开会话，或点行尾“打开”。
 - **运行中的会话**被锁定：不能移动、归档、删除或导出备份。
 
-### 右键菜单 / Context menus
+### 右键菜单
 
 - **会话行右侧 … / 右键**：移动到另一工作区…、备份会话、删除会话…；归档/取消归档仍使用 DSH 原生菜单项。
 - **工作区右侧 … / 右键**：导入会话…，直接把压缩包还原到该工作区。
 
-### 草稿救援 / Draft rescue
+### 草稿救援
 
 “草稿救援”标签页读取浏览器 `localStorage` 中 `dsh.conversation.*` 的草稿（包括无标题、已归档甚至会话已不存在的输入框内容），可以：
 
@@ -75,7 +61,7 @@ These screenshots show an isolated demo environment. Every session, draft and fo
 - 复制到剪贴板；
 - 删除草稿。
 
-### 会话同步 / Session sync（Git 与 OneDrive）
+### 会话同步（Git 与 OneDrive）
 
 把会话按工作区打包，增量同步到自己的 Git 仓库（GitHub 或任何 Git 远端），或者写入 OneDrive 内的专用仓库文件夹，由 OneDrive 客户端在设备之间传递。同步 Tab 的“同步方式”可以二选一：
 
@@ -149,23 +135,25 @@ These screenshots show an isolated demo environment. Every session, draft and fo
 
 令牌不会写进配置或索引；归档是属性变化，会触发该会话包更新。
 
-## 环境需求 / Requirements
+## 环境需求
 
 - DeepSeek Harness `>=0.2.3-alpha.2 <0.4.0-0`
-- DSH Web 界面（`dsh web` 或 Desktop）
+- DeepSeek Harness Web / Desktop
 - 会话同步：
   - 选择 **Git 仓库** 时需要本机 `git`；用 GitHub CLI 认证时需要 `gh`
   - 选择 **OneDrive** 时需要已安装并登录 Microsoft OneDrive 同步客户端，且该文件夹对运行 DSH 的用户可读写；不需要 `git`
 
-## 安装 / Install
+## 安装
 
-### 从 npm 安装（推荐）
+### 在 DeepSeek 客户端内通过官方插件安装程序或插件市场安装（推荐）
+
+打开插件页 → 点击`添加插件` → 键入 `dsh-rea-deploy` → 点击"安装"。
+
+### 在 PowerShell 通过 npm 安装
 
 ```sh
-dsh plugin add dsh-session-manager-enhanced
+dsh plugin --profile <profile> add dsh-session-manager-enhanced
 ```
-
-或在 Web 界面的 **插件 / Plugin Manager → 添加插件 / Add plugin** 里输入包名 `dsh-session-manager-enhanced`（可附加版本号），安装完成后选择 **立即启用 / Enable now**。插件详情页的 **版本 / Versions** 可以检查并更新到后续发布的 npm 版本。
 
 ### 从本目录安装
 
@@ -175,7 +163,7 @@ dsh plugin add dsh-session-manager-enhanced
 dsh plugin add "<本目录绝对路径>"
 ```
 
-或在 **插件 / Plugin Manager → 添加插件 / 本地目录** 选择本目录。
+或在 **插件 → 添加插件 / 本地目录** 选择本目录。
 
 本地开发时使用 `link:` 安装，修改 `lib/client.js` 后客户端会热更新；修改 `lib/host.js` 或清单后，在 Plugin Manager 里禁用再启用本插件（或重新安装）以重载宿主端。
 
@@ -189,7 +177,7 @@ dsh plugin add "<本目录绝对路径>"
 
 除“会话同步”外，数据都留在本机；只有启用同步并执行备份/还原时才会访问你配置的 Git 远端或 OneDrive 仓库文件夹。OneDrive 方式本身不发起任何网络请求，上传与下载由 OneDrive 客户端完成。
 
-## 宿主 API / Host API
+## 宿主 API
 
 客户端通过宿主注册的同源路由调用，无需额外端口：
 
@@ -214,12 +202,12 @@ dsh plugin add "<本目录绝对路径>"
 
 批量接口返回 `results`，逐项给出 `ok` 或 `error.code / error.message`。
 
-## 分类 / Category
+## 分类
 
 - 插件目录分类：**会话与消息**（`category: session`）
 - 目录条目：[docs/awesome-entry.yml](docs/awesome-entry.yml)
 
-## 仓库结构 / Layout
+## 仓库结构
 
 ```
 package.json           清单：engines.dsh、dsh.bundle.patch、dsh.client、exports、files
@@ -238,7 +226,7 @@ test/                  日志/归档、同步引擎（含 OneDrive 双机往返�
 docs/awesome-entry.yml 插件目录条目
 ```
 
-## 开发 / Development
+## 开发
 
 ```sh
 npm run check   # 检查 host/client/sync/preferences/sync-cli/log-format 语法
@@ -253,7 +241,7 @@ npm test        # node --test test/
 - `test/client-sync.test.mjs`：在无浏览器的轻量渲染器中驱动真实同步页，验证切换 OneDrive、浏览并选择文件夹、测试连接、保存配置、非法路径校验，以及还原时把远端偏好映射到本机工作区 UUID、保留本地无关视图字段、带上 `forcePreferences:true` 并提示覆盖本机未备份布局、回写镜像确认基线、刷新提示、启动待应用快照与置顶失败警告。
 - `test/host-routes.test.mjs`：宿主会话路由、缓存清理、OneDrive 文件夹浏览/状态/配置路由，以及偏好镜像上报、备份/还原桥接、实时置顶重排、待应用确认流程；模拟新还原会话首次置顶被拒后重试成功、`unchanged` 布局下仍补回丢失的置顶，以及本机布局冲突时手动路由强制采用远端、持续拒绝时校验失败、记录日志并返回给客户端警告。
 
-## 限制 / Limits
+## 限制
 
 - 运行中的会话不允许移动、归档、删除或导出，避免破坏正在写入的 Agent 状态。
 - 删除会话只移除会话日志与索引记录，无法撤销；被多个会话共享的附件对象会保留。
@@ -274,6 +262,6 @@ npm test        # node --test test/
 - 无标题过滤以备份当时日志中的最新有效标题为准：尚未生成标题的日志会被排除，之后标题出现时下一次备份会自动把它作为新会话纳入。v0.2.6 只在同步仓库与本机同步状态中清理旧版本误备份的无标题副本，绝不删除 DSH 本机日志；需要清理本机无效日志时请使用 DSH 或会话管理页的删除功能。
 - 还原置顶最终以 Host 注册表接受的情况为准：若目标会话在本机已被归档、已不存在，或 DSH 注册表持续拒绝写入，这些 id 不会被强制置顶，结果会明确列出未应用的 id 与错误并记录到 `sync.log`。修复后如果仍出现置顶未生效，请查看结果中的 `failures` 或该日志定位具体 id。
 
-## 许可 / License
+## 许可
 
 MIT
