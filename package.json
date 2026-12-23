@@ -1,9 +1,9 @@
 {
   "name": "dsh-session-manager-enhanced",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "private": false,
   "type": "module",
-  "description": "Session manager for the DSH Web UI: move, archive, delete, export/import sessions, merge several sessions into a new one in chronological order with disjoint time ranges (newer sessions last) and a chosen Agent preset actually used by the participants, rescue composer drafts, remove orphan projection-cache files without touching session data, plus manual and automatic session sync to a Git repository or a folder inside your own OneDrive. Session titles travel with their logs, and pinned order, manual order and sort mode can be synced across devices with conflict protection; untitled sessions are excluded from backups. · DSH Web 会话管理增强版：跨工作区批量移动、归档、删除、导入导出会话，支持把多个会话按时间从早到晚合并为一个新会话（各会话时间范围互不重叠、时间较新的在后），并保留参与会话实际使用过的所选 Agent 预设；救援输入框草稿，只清理无对应会话的孤立投影缓存文件，并支持基于 Git 仓库或 OneDrive 文件夹的手动/自动会话同步；会话标题随日志同步，置顶顺序、手动排序与排序模式也可跨设备同步并带冲突保护，备份前自动排除无标题会话。",
+  "description": "Session manager for the DSH Web UI: move, archive, delete, export/import sessions, merge several sessions into a new one in chronological order after removing each session's trailing failed turns (disjoint effective time ranges, newer sessions last) and a chosen Agent preset actually used by the participants, rescue composer drafts, remove orphan projection-cache files without touching session data, plus manual and automatic session sync to a Git repository or a folder inside your own OneDrive. Session titles travel with their logs, and pinned order, manual order and sort mode can be synced across devices with conflict protection; untitled sessions are excluded from backups. · DSH Web 会话管理增强版：跨工作区批量移动、归档、删除、导入导出会话，支持把多个会话按有效时间从早到晚合并为一个新会话（所有参与会话先剔除末尾失败轮，各会话有效时间范围互不重叠、时间较新的在后），并保留参与会话实际使用过的所选 Agent 预设；救援输入框草稿，只清理无对应会话的孤立投影缓存文件，并支持基于 Git 仓库或 OneDrive 文件夹的手动/自动会话同步；会话标题随日志同步，置顶顺序、手动排序与排序模式也可跨设备同步并带冲突保护，备份前自动排除无标题会话。",
   "keywords": [
     "dsh-plugin",
     "dsh",

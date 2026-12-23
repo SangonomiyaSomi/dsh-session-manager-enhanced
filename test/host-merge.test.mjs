@@ -4,6 +4,7 @@ import { basename, join } from 'node:path'
 import { tmpdir } from 'node:os'
 import test from 'node:test'
 import { apply, decodeLog, encodeLog, encodeSegment, projectKey, sessionLogName } from '../lib/host.js'
+import { sessionTimeRange } from '../lib/merge.js'
 
 const LOG_NAME = sessionLogName(4, 'zstd')
 
@@ -378,10 +379,13 @@ test('host merge: overlapping session time ranges are rejected and nothing is wr
   const host = makeHost(root, [ws])
   t.after(async () => { await rm(root, { recursive: true, force: true }) })
   const first = buildSession('session-first', { title: '较早', cwd: ws, createdAt: 1_000_000, turns: [{ user: 'hello-first', reply: 'r-first' }] })
+  const firstRange = sessionTimeRange(first.header, first.events)
+  // The late session/title record is not inherited and must not stretch the effective range.
+  assert.ok(firstRange.end < first.events.at(-1).time)
   // Starts exactly at the last event instant of the first session: sharing even one instant is an overlap.
-  const touching = buildSession('session-touching', { title: '相接', cwd: ws, createdAt: first.events.at(-1).time, turns: [{ user: 'hello-touching', reply: 'r-touching' }] })
+  const touching = buildSession('session-touching', { title: '相接', cwd: ws, createdAt: firstRange.end, turns: [{ user: 'hello-touching', reply: 'r-touching' }] })
   // Starts one millisecond earlier still inside the first session's range.
-  const inside = buildSession('session-inside', { title: '重叠', cwd: ws, createdAt: first.events.at(-1).time - 1, turns: [{ user: 'hello-inside', reply: 'r-inside' }] })
+  const inside = buildSession('session-inside', { title: '重叠', cwd: ws, createdAt: firstRange.end - 1, turns: [{ user: 'hello-inside', reply: 'r-inside' }] })
   await writeSession(root, first)
   await writeSession(root, touching)
   await writeSession(root, inside)
@@ -390,8 +394,8 @@ test('host merge: overlapping session time ranges are rejected and nothing is wr
   const options = await host.call('merge/options', {})
   assert.equal(options.status, 200)
   const listed = new Map(options.json.sessions.map((session) => [session.id, session]))
-  assert.deepEqual(listed.get('session-first').timeRange, { start: 1_000_000, end: first.events.at(-1).time })
-  assert.deepEqual(listed.get('session-touching').timeRange, { start: touching.header.createdAt, end: touching.events.at(-1).time })
+  assert.deepEqual(listed.get('session-first').timeRange, firstRange)
+  assert.deepEqual(listed.get('session-touching').timeRange, sessionTimeRange(touching.header, touching.events))
 
   const before = (await host.listLogs()).length
   assert.equal(before, 3)

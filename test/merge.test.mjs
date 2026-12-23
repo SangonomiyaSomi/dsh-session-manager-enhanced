@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mergeLogs, prepareSegment, trailingFailureCut, sourceStartOf, effectivePresetOf } from '../lib/merge.js';
+import { mergeLogs, prepareSegment, trailingFailureCut, sourceStartOf, effectivePresetOf, sessionTimeRange, timeRangesOverlap } from '../lib/merge.js';
 
 const CWD = 'D:\\Workspace\\Demo';
 
@@ -586,16 +586,92 @@ test('merge: session time ranges must be disjoint and newer sessions stay at the
   assert.throws(() => merge({ target: overlapLate, sources: [overlapEarly], preset: 'standard' }), /time ranges overlap/);
 
   // Sharing only the boundary instant still counts as an overlap.
-  const first = makeSession('session-touch-a', { createdAt: 7_000_000, turns: [{ user: 'touch-a', reply: 'r-touch-a' }] });
-  const touching = makeSession('session-touch-b', { createdAt: first.events.at(-1).time, turns: [{ user: 'touch-b', reply: 'r-touch-b' }] });
+  const first = makeSession('session-touch-a', { title: '端点早', createdAt: 7_000_000, turns: [{ user: 'touch-a', reply: 'r-touch-a' }] });
+  const firstEffectiveEnd = sessionTimeRange(first.header, first.events).end;
+  // The inherited-excluded session/title after the last turn must not stretch the effective range.
+  assert.ok(firstEffectiveEnd < first.events.at(-1).time);
+  const touching = makeSession('session-touch-b', { createdAt: firstEffectiveEnd, turns: [{ user: 'touch-b', reply: 'r-touch-b' }] });
   assert.throws(() => merge({ target: touching, sources: [first], order: ['session-touch-a', 'session-touch-b'], preset: 'standard' }), /time ranges overlap/);
 
   // One millisecond of separation is enough for disjoint ranges, and the older session stays in front.
-  const after = makeSession('session-after', { createdAt: first.events.at(-1).time + 1, turns: [{ user: 'after', reply: 'r-after' }] });
+  const after = makeSession('session-after', { createdAt: firstEffectiveEnd + 1, turns: [{ user: 'after', reply: 'r-after' }] });
   const adjacent = merge({ target: after, sources: [first], order: ['session-touch-a', 'session-after'], preset: 'standard' });
   assert.deepEqual(audit(adjacent).problems, []);
   assert.deepEqual(adjacent.report.order, ['session-touch-a', 'session-after']);
   assert.deepEqual(adjacent.events.filter((event) => event.type === 'user/message').map((event) => event.data.content[0].text), ['touch-a', 'after']);
+});
+
+test('merge: trailing failed turns are removed from every participant and never stretch the effective time range', () => {
+  // Three same-project sessions whose raw tails overlap: each one has a failed final turn and
+  // late presentation/end-seed records long after its last healthy reply.
+  const first = makeSession('session-first', {
+    title: '第一会话',
+    createdAt: 1_000_000,
+    turns: [{ user: 'first-q1', reply: 'first-a1' }, { user: 'first-q2', reply: 'first-a2' }, { user: 'first-failed-late', outcome: 'error' }],
+  });
+  const firstFailedStart = first.events.findIndex((event) => event.type === 'turn/start' && event.data.turn === 3);
+  for (const event of first.events.slice(firstFailedStart)) event.time += 50_000_000;
+  first.events.push({ type: 'session/end-seed', seq: first.events.length, time: 80_000_000, data: {} });
+
+  const second = makeSession('session-second', {
+    title: '中间会话',
+    createdAt: 10_000_000,
+    turns: [{ user: 'second-q1', reply: 'second-a1' }, { user: 'second-q2', reply: 'second-a2' }, { user: 'second-failed-late', outcome: 'error' }],
+  });
+  const secondFailedStart = second.events.findIndex((event) => event.type === 'turn/start' && event.data.turn === 3);
+  for (const event of second.events.slice(secondFailedStart)) event.time += 100_000_000;
+  second.events.push({ type: 'session/end-seed', seq: second.events.length, time: 300_000_000, data: {} });
+
+  const third = makeSession('session-third', {
+    title: '最新会话',
+    createdAt: 200_000_000,
+    turns: [{ user: 'third-q1', reply: 'third-a1' }, { user: 'third-failed-late', outcome: 'error' }],
+  });
+  const thirdFailedStart = third.events.findIndex((event) => event.type === 'turn/start' && event.data.turn === 2);
+  for (const event of third.events.slice(thirdFailedStart)) event.time += 200_000_000;
+  third.events.push({ type: 'session/end-seed', seq: third.events.length, time: 500_000_000, data: {} });
+
+  // Effective ranges ignore the failed tail and the non-inherited late records; the three sessions are ordered and disjoint again.
+  const r1 = sessionTimeRange(first.header, first.events);
+  const r2 = sessionTimeRange(second.header, second.events);
+  const r3 = sessionTimeRange(third.header, third.events);
+  assert.ok(r1.end < 50_000_000);
+  assert.ok(r2.end < 110_000_000);
+  assert.ok(r3.end < 400_000_000);
+  assert.ok(r1.start <= r1.end && r1.end < r2.start && r2.end < r3.start);
+  assert.equal(timeRangesOverlap(r1, r2), false);
+  assert.equal(timeRangesOverlap(r2, r3), false);
+
+  // The newest third session is the target; the older two are sources. Every trailing failed turn is removed.
+  const result = mergeLogs({ target: third, sources: [first, second], preset: 'standard', newId: 'session-merged-test', cwd: CWD, createdAt: 900_000_000, now: 900_000_000 });
+  assert.deepEqual(result.report.order, ['session-first', 'session-second', 'session-third']);
+  assert.equal(result.header.agentPreset, 'standard');
+  assert.equal(result.title, '最新会话');
+  const out = texts(result);
+  for (const text of ['first-q1', 'first-a1', 'first-q2', 'first-a2', 'second-q1', 'second-a1', 'second-q2', 'second-a2', 'third-q1', 'third-a1']) {
+    assert.ok(out.includes(text), 'missing healthy content ' + text);
+  }
+  assert.ok(out.indexOf('first-q2') < out.indexOf('second-q1'));
+  assert.ok(out.indexOf('second-q2') < out.indexOf('third-q1'));
+  // No user message or content from any dropped trailing failed turn survives, target included.
+  for (const text of ['first-failed-late', 'second-failed-late', 'third-failed-late']) assert.equal(out.includes(text), false, text + ' leaked from a dropped failed turn');
+  const byId = new Map(result.report.segments.map((segment) => [segment.id, segment]));
+  assert.deepEqual(byId.get('session-first').droppedFailedTurns.map((turn) => turn.reason), ['error']);
+  assert.deepEqual(byId.get('session-second').droppedFailedTurns.map((turn) => turn.reason), ['error']);
+  assert.deepEqual(byId.get('session-third').droppedFailedTurns.map((turn) => turn.reason), ['error']);
+  // Only the merged title is appended; no late metadata or failed turn events enter the result.
+  assert.equal(result.events.filter((event) => event.type === 'session/title').length, 1);
+  assert.equal(result.events.some((event) => event.type === 'session/end-seed'), false);
+  assert.equal(result.events.filter((event) => event.type === 'turn/start').length, 2 + 2 + 1);
+  // The environment head still comes from the target (third segment) and is hosted in the first segment's opening step.
+  assert.equal(result.report.headProvider, 'session-third');
+  const head = result.events[result.report.protectedHeadSeq];
+  assert.equal(head.type, 'system/message');
+  assert.equal(head.data.message.id, 'sys-session-third');
+  assert.equal(head.data.turn, 1);
+  assert.equal(head.data.step, 1);
+  assert.equal(result.events[head.seq - 1].type, 'step/start');
+  assert.deepEqual(audit(result).problems, []);
 });
 
 test('merge: the selected preset must be recorded by a participating session', () => {
