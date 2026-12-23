@@ -107,8 +107,17 @@ const workspaceMenu = menus.find((menu) => menu.target === 'workspace');
 assert.ok(sessionMenu && workspaceMenu, 'both context menus registered');
 
 const sessionActions = sessionMenu.resolve({ sessionId: 'abc', displayTitle: 'Demo' });
-assert.equal(Array.from(sessionActions, (action) => action.id).join(','), 'dsme.move,dsme.backup,dsme.delete');
+assert.equal(Array.from(sessionActions, (action) => action.id).join(','), 'dsme.merge,dsme.move,dsme.backup,dsme.delete');
 for (const action of Array.from(sessionActions)) assert.equal(typeof action.run, 'function');
+assert.ok(styleElements[0].textContent.includes('.dsme-merge-order'), 'stylesheet carries merge dialog rules');
+
+// The bulk "合并到" control sits immediately before "移动" in the action bar.
+const toolbarActions = source.indexOf("const actions = h('div', { className: 'dsme-actions' }");
+assert.ok(toolbarActions > 0, 'action bar found');
+const mergeButton = source.indexOf("openDialog({ kind: 'merge', ids: actionable.slice() })", toolbarActions);
+const moveButton = source.indexOf("openDialog({ kind: 'move', ids: actionable.slice() })", toolbarActions);
+assert.ok(mergeButton > toolbarActions && moveButton > mergeButton, '合并到 sits left of 移动');
+assert.ok(source.indexOf("L('合并到', 'Merge into'))", toolbarActions) < source.indexOf("L('移动', 'Move'))", toolbarActions), 'labels in expected order');
 
 const workspaceActions = workspaceMenu.resolve({ workspaceId: 'w1', path: 'D:\\Work', displayTitle: 'Work' });
 assert.equal(Array.from(workspaceActions, (action) => action.id).join(','), 'dsme.import');
