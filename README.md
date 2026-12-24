@@ -85,6 +85,15 @@
 - **会话行右侧 … / 右键**：合并到…、移动到另一工作区…、备份会话、删除会话…；归档/取消归档仍使用 DSH 原生菜单项。
 - **工作区右侧 … / 右键**：导入会话…，直接把压缩包还原到该工作区。
 
+### 启动时自动修复工作区登记
+
+旧版本移动会话时可能把同一个会话同时记在旧工作区和新工作区的 `sessionIds` 里。DSH 重启时会认为工作区注册表不一致，导致全部工作区无法加载、侧栏会话消失（会话日志本身仍在磁盘上）。自 v0.3.3 起，插件加载时会在 DSH 工作区注册表读取数据之前检查 `<DSH_HOME>/storages/workspace.json`（未设置 `DSH_HOME` 时为 `~/.dsh/storages/workspace.json`），并且只修复能够确认归属的重复记账：
+
+- **判定依据**：读取该会话在 `<DSH_HOME>/sessions` 下的日志头 `cwd`。只有恰好一份可读日志、`cwd` 唯一指向某个已登记工作区、且该工作区也在重复记账的工作区之中时才会修复：只保留实际所在工作区的记账（同一工作区内多余重复项也只留一条），移除其他工作区里的这个会话。其他会话、工作区顺序、标题、归档/置顶、时间戳及其他字段保持不动。
+- **先备份再原子替换**：改写前把原文件原样保存为同目录的 `workspace.json.repair-backup-<UTC 时间>.bak`（已有同名文件时追加序号），再用临时文件加原子重命名替换目标文件。修复完成后的后续启动不会重复改写或再次备份。
+- **结果可见**：本次启动实际修复或遇到问题时，打开“会话管理增强版”会弹出一次提示，说明清理的重复记账数量与备份文件名；`list` 接口的响应同时附带 `startupRepair` 报告。注册表正常时不提示，也不改写文件。
+- **不猜测**：会话日志缺失、损坏或指向多个位置，实际所在工作区并未持有该记账，多个工作区声明同一路径，或文件不是可识别的 v2 workspace 数据时，文件保持原样并记录警告，仍需人工处理。自动修复不会删除或恢复任何会话日志，也不处理重复 `sessionIds` 以外的注册表损坏。
+
 ### 草稿救援
 
 “草稿救援”标签页读取浏览器 `localStorage` 中 `dsh.conversation.*` 的草稿（包括无标题、已归档甚至会话已不存在的输入框内容），可以：
@@ -216,7 +225,7 @@ dsh plugin add "<本目录绝对路径>"
 
 | 路由 | 作用 |
 | --- | --- |
-| `POST /api/session-manager-enhanced/list` | 会话、工作区、归档状态与标题快照 |
+| `POST /api/session-manager-enhanced/list` | 会话、工作区、归档状态与标题快照；本次进程的启动修复实际改写了文件、遇到无法判定的冲突或修复失败时，附加 `startupRepair` 报告 |
 | `POST /api/session-manager-enhanced/merge/options` | 合并向导选项：可用 Agent 预设（含默认预设）、每个会话实际生效的预设与有效闭区间时间范围 `timeRange: { start, end }`（已剔除末尾失败轮与不继承的元事件） |
 | `POST /api/session-manager-enhanced/merge` | 合并会话：`{ sourceIds, targetId, order, preset, keepOriginals, targetPath }`。`order` 可省略（宿主按有效时间范围从早到晚排序）；显式传入时必须时间升序。有效时间范围重叠或把较新的会话放前面返回 `merge-invalid-request`；所选预设没有参与会话实际使用过返回 `merge-preset-invalid`；返回新会话、顺序、环境头提供者与逐段统计、已删除原会话及警告 |
 | `POST /api/session-manager-enhanced/move` | 批量移动会话到目标工作区 |
@@ -251,6 +260,7 @@ lib/host.js            宿主端：会话定位、移动、归档、删除、导
 lib/merge.js           合并引擎：所有参与会话的失败轮裁剪、来源首条用户定位、预设兼容、有效时间范围与顺序校验、受保护环境头提取与重映射
 lib/archive.js         零依赖 zip / tar.gz 读写
 lib/log-format.js      DSH 会话日志格式：zstd 帧、header、编码/重写
+lib/startup-repair.js  启动时修复旧版残留的重复会话记账：按日志 header 判定归属、备份原文并原子替换 workspace.json
 lib/sync.js            同步引擎：两种 provider（Git / OneDrive）、扫描、指纹、索引、备份/还原
 lib/preferences.js     视图偏好模型：从 dsh.workspace.view.v5 规范化排序/置顶快照、过滤无效会话 id、稳定哈希、防冲突基线
 lib/sync-cli.js        离线 CLI：DSH 退出后执行备份（两种同步方式通用）
@@ -265,7 +275,7 @@ docs/awesome-entry.yml 插件目录条目
 ## 开发
 
 ```sh
-npm run check   # 检查 host/client/sync/preferences/sync-cli/log-format 语法
+npm run check   # 检查 host/client/sync/preferences/sync-cli/log-format/startup-repair 语法
 npm test        # node --test test/
 ```
 
@@ -278,6 +288,7 @@ npm test        # node --test test/
 - `test/merge.test.mjs`：合并引擎：按有效时间从早到晚的多路合并（覆盖目标位于末尾时环境头前移）、目标与来源各自末尾连续失败轮（error / aborted / 未闭合）整轮裁剪（含其中的用户消息）、有效时间范围忽略失败轮与不继承的元事件（如晚到的 session/end-seed、session/title）、三个连续会话剔除各自末尾失败轮后按有效时间范围成功合并的回归、来源从首条真实用户消息起保留并剔除初始提示词、同预设保留与跨预设剔除控制/重试记录、受保护环境头位置与坐标校验（缺失时报错）、目标不兼容时借兼容来源的初始系统提示、闭区间时间重叠（含端点相接）拒绝、较新会话放前面拒绝、替换节点与 `headerSeq`/`sourceEventSeqs` 等引用重映射、标题选择与非法输入。
 - `test/host-merge.test.mjs`：宿主合并路由：`merge/options` 返回可用预设、实际生效预设与每个会话的有效时间范围；写入新的 zstd 日志到所选工作区并登记；默认保留原会话；取消保留时删除全部参与原会话；默认按有效时间升序、较新放前面/有效时间范围重叠/未知预设均被拒绝且不写入不删除。
 - `test/host-routes.test.mjs`：宿主会话路由、缓存清理、OneDrive 文件夹浏览/状态/配置路由，以及偏好镜像上报、备份/还原桥接、实时置顶重排、待应用确认流程；模拟新还原会话首次置顶被拒后重试成功、`unchanged` 布局下仍补回丢失的置顶，以及本机布局冲突时手动路由强制采用远端、持续拒绝时校验失败、记录日志并返回给客户端警告。
+- `test/startup-repair.test.mjs`：启动自动修复：跨工作区重复记账按日志头 `cwd` 归位、同一工作区内重复去重、多个冲突独立处理、原文备份与原子替换、幂等、不覆盖已有备份；日志缺失、损坏、歧义或归属不符及不支持的格式均不改写，混合场景只修复可判定项，并验证 `DSH_HOME` 解析与单进程只运行一次。
 
 ## 限制
 
@@ -305,6 +316,7 @@ npm test        # node --test test/
 - 布局差异不会自动合并两个不同的手动顺序：自动还原/未强制调用按“本机优先”，保留本机并报告 `local-changed` 或 `conflict`，下一次备份会用本机布局覆盖仓库快照；同步页的显式手动还原（`forcePreferences:true`）则以仓库快照为准，会覆盖本机尚未备份的布局修改，并给出明确提示。排序模式切回“最近更新”时，各设备 DSH 自身会丢弃手动位置，远端快照也会清空 `sessionOrderByAccount`。
 - 无标题过滤以备份当时日志中的最新有效标题为准：尚未生成标题的日志会被排除，之后标题出现时下一次备份会自动把它作为新会话纳入。v0.2.6 只在同步仓库与本机同步状态中清理旧版本误备份的无标题副本，绝不删除 DSH 本机日志；需要清理本机无效日志时请使用 DSH 或会话管理页的删除功能。
 - 还原置顶最终以 Host 注册表接受的情况为准：若目标会话在本机已被归档、已不存在，或 DSH 注册表持续拒绝写入，这些 id 不会被强制置顶，结果会明确列出未应用的 id 与错误并记录到 `sync.log`。修复后如果仍出现置顶未生效，请查看结果中的 `failures` 或该日志定位具体 id。
+- **启动自动修复的边界**：只处理 `storages/workspace.json`（workspace 单元 v2）中能由会话日志头 `cwd` 证明归属的重复 `sessionIds` 记账，改写前备份为 `workspace.json.repair-backup-<UTC 时间>.bak`。日志缺失、损坏或位置有歧义、实际所在工作区并未持有该记账、多个工作区声明同一路径，或其他格式异常时不会猜测和改写；它不会重建已删除的会话日志，也不处理 `workspace.json` 以外的数据。无法自动修复时请先备份，再手工校正或从备份恢复。
 
 ## 许可
 
