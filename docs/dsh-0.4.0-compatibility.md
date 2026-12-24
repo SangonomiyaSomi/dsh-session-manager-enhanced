@@ -1,7 +1,7 @@
 # DSH 0.4.0 兼容性评估与适配准备
 
 > 评估基线：`deepseek-harness` 本地仓库 `master` = tag `dsh-v0.4.0-alpha.1`（`e018ed8b99eca2bef24dcd5299146e4e9ab002c4`，2026-12-23）；本插件 v0.3.3（`2dcc339f07c12106ad9ae7f7e4f627bcddd46ae4`）。
-> 状态（更新）：**预发布版 0.4.0 的适配代码已落地，并在隔离的 DSH 0.4.0-alpha.1 上通过第九节列出的核心流程实测；代码未提交、未发布。** 第一至八节保留为评估阶段的基线记录（其中「尚未支持」描述的是评估当时的状态）；实现与验证结果见文末「九」。
+> 状态（更新）：**v0.4.1 正式版已完成实现与隔离验证：导出/备份统一写新版归档格式（`formatVersion: 2` + 现代工作区模型），导入/还原/合并按目标 DSH 版本（0.3.x / 0.4.x）转换；在隔离的真实 DSH 0.3.0-rc.5 与 0.4.0-alpha.1 上通过导出/导入、合并与备份/还原实测，详见第十一节。** 第一至八节保留为评估阶段的基线记录（其中「尚未支持」描述的是评估当时的状态）；第九、十节是预发布阶段的历史记录，其“不支持降级”“仅预发布”“合并与环境事件未实测”等阶段性结论已被第十一节取代。
 
 ## 一、结论摘要
 
@@ -176,3 +176,74 @@
 - **界面实测**：在干净隔离 DSH 0.4.0 Web 中用无头 Edge 打开并等待客户端自动应用偏好：`localStorage` 的 `dsh.workspace.view.v5` 为 `orderBy=manual`；三个工作区账户中来自备份的会话相对顺序全部保留，`__flat_session_order__` 中来自备份的 20 条顺序全部保留；镜像同步文件随后也报告 manual。全新 DSH 0.4.0 打开 Web 时会自行生成一条未命名占位会话（位于原工作区，追加进对应账户与 flat，不计入备份内容）；它不属于还原结果。
 - **限制**：v0.3.0 的备份清单仅保存排序后的会话 id，没有保存旧版注册表内部的账目顺序；新设备的内部账目顺序采用源界面的可见手动顺序，界面的工作区顺序、组内顺序、置顶与归档效果与备份一致，旧版内部顺序无法从此格式恢复。仅 OneDrive 方式的备份还原做了 0.4 端到端实测；Git 方式未单独验证。合并实际写入与真实 DSH 0.4 新事件日志仍未端到端验证；SQLite 等非 JSONL 后端不支持。
 - **升级方向**：不支持也不考虑将 DSH 0.4.0 的导出或备份还原回 DSH 0.3.x；升级到 0.4.0 是必然方向。v0.3.3 是 0.3.x 最后一个版本，不再发布 v0.3.4。本预发布版按用户指定仅发布到 GitHub Release（pre-release）与 npm 的 `next` 标签，插件市场条目未同步更新。
+> 注：以上“升级方向”为 v0.4.0 预发布阶段的结论，**已被 v0.4.1 取代**：正式版通过插件在导出/导入、备份/还原中按目标 DSH 版本转换，支持 DSH 0.3.x ↔ 0.4.x 双向迁移（旧版 DSH 上请使用 v0.4.1 或更新插件执行还原）。仍不再单独发布 v0.3.4。详见下一节。
+
+## 十一、v0.4.1 正式版：双向兼容实现与验证记录
+
+> 本节是正式版交付记录，取代第九、十节中“不支持 0.4→0.3 还原”“仅发布预发布版”“合并与新事件未实测”等阶段性结论；第九、十节保留为历史记录。正式版插件版本为 `0.4.1`（npm 的 `0.4.0` 与 GitHub 标签 `v0.4.0` 已被预发布占用，同版本不可覆盖，故递增补丁版本）。本节实测使用真实安装的 DSH `0.3.0-rc.5` 与 `0.4.0-alpha.1`（即用户提供的新版安装程序；安装资源中版本标识均为 `0.4.0-alpha.1`），全部在隔离的 `DSH_HOME` 与隔离数据副本上完成。
+
+### 11.1 目标与新版归档格式（formatVersion 2）
+
+目标：所有新导出与备份按新版格式写；导入、还原与合并按目标 DSH 的版本转换数据。实现不修改 DSH 本体，也不在导出/备份时改动历史事件。
+
+- **统一写入**：单/多会话导出的每个 `manifest.json` 与顶层 `dsh-session-manager.json`，以及同步备份的 `dsh-sync/index.json`、`workspaces/<key>/workspace.json`、每个会话 zip 的 `manifest.json`，都写入 `formatVersion: 2`、`format: { name: "dsh-session-manager-archive", version: 2 }`、`target: "dsh-0.4+"`、`source: { family: "modern" | "legacy" }`。`source.family` 仅记录归档产生于哪一代 DSH；还原到哪一代由还原时本机注册表决定。
+- **现代工作区模型**：`workspace: { key, workspaceId, title, path, directories, defaultEnvironmentId, environments: [{ id, resources: [{ kind: "dir", path }] }] }`。`path` 是主目录，`directories` 是该默认环境的目录列表。DSH 0.4 上取真实 v3 记录与 `environments` 表（全部环境及资源）；DSH 0.3.x 上由 v2 的 `path` 与标题合成单环境模型，环境 id 为 `legacy-env-<workspaceKey(path)>`。导出模型不包含工作区的其他会话 id，避免单会话导出泄露未选择的会话。
+- **保留旧结构**：`schema: 1`、`kind`、旧索引字段、`workspaces/<key>/sessions/<id>.zip` 布局、`attachments/v1/…` 附件、偏好快照格式均保留。旧版读取器可忽略新字段；没有 `formatVersion` 与 `workspace` 模型的旧归档/旧备份继续可读，缺失的目录列表由 `path` 合成。
+- **实现位置**：新增 `lib/compat.js`（归档信封、两种工作区模型、`convertLogText`）；`lib/host.js` 的 `buildExport`、`importArchive`、`prepareRestoreWorkspaces`/`finalizeRestoreWorkspaces`、`mergeSessions`；`lib/sync.js` 的 `readWorkspaceRegistry`、扫描会话、`buildSessionPackage`、`writeWorkspaceManifests`、`runBackup`、`readBackupWorkspaces`；`lib/merge.js` 的丢弃类型集合。`package.json` 版本为 `0.4.1`，`engines.dsh` 仍为 `>=0.2.3-alpha.2 <0.5.0-0`。
+
+### 11.2 按目标版本转换的规则
+
+- **目标版本判定**：`isModernRegistry(workspaceRegistry)` 为真（存在带 `environments.mainDirectory` 或带 `accounts()`/`defaultEnvironmentId` 的实体）即 `modern`（DSH 0.4 系列）；否则为 `legacy`（DSH 0.3.x）。
+- **日志（`convertLogText`）**：只有出现 `environment/change` 时才解析并改写；否则返回原文，避免无谓改动或要求普通旧日志也满足额外结构。
+  - `modern`：把每条 `environment/change` 的 `data.id` 重设为目标工作区在本机的 `defaultEnvironmentId`（源机器的环境 id 在新设备/新工作区无效），并移除旧版兼容留下的 `ignorable`；其余事件、`seq`、引用不变。日志没有该事件时不主动注入，DSH 0.4 会把旧日志当作未跟随环境的历史读取，并在该会话下一轮开始时自动补写目标默认环境的事件。
+  - `legacy`：0.3.x 会拒绝不含 `ignorable: true` 的未知必需事件。插件为每条 `environment/change` 加上 `ignorable: true`，不删除事件、不重排 `seq`、不改引用（因此转换可逆）；DSH 0.3 的日志读取器会原样保留而不解释该事件，其他事件原样可读。选择“标记”而不是“删除并重编号”是依据 0.3.0-rc.5 存储契约中 `ignorable === true` 的放行规则，并已用真实旧版服务读取验证（见 11.4）。
+  - 失败处理：转换发生在该会话写盘之前；解析失败会抛出 `import-version-convert-failed`。逐项结果 `restored[].converted` 给出 `target`、`removedEnvironmentEvents`、`retargetedEnvironmentEvents`、`markedIgnorableEnvironmentEvents`、`reactivatedEnvironmentEvents`。
+- **头部与落盘**：`importArchive` 会把 `cwd` 改成本机目标目录、规范 `id`/`delegationDepth` 并移除 `origin`/`parentSession`；`modern` 目标额外把头部限制为 DSH 0.4 接受的键，最终保留的字段为 `type,version,id,createdAt,isSeeded,delegationDepth,cwd,agentPreset`（`origin`/`parentSession` 在导入时删除，其他旧版专属键被丢弃），避免旧版专属键被 0.4 严格校验拒绝。写回统一经插件 `encodeLog`：zstd 时第一帧只含 header 行、正文为后续帧，这是 DSH 0.4 `list()` 能识别会话的前提。
+- **工作区（同步还原）**：`prepareRestoreWorkspaces` 对两代都生效。DSH 0.4 上，缺失的工作区按归档默认环境的主目录创建 v3 记录并恢复标题；若归档默认环境还有其他目录且本机存在，调用 `registry.environments.setResources(defaultEnvironmentId, resources)` 按序恢复；缺失目录记入 `warnings` 与 `downgraded`；新建工作区按归档顺序用 `registry.insertBefore` 排入。DSH 0.3.x 上用 `registry.create(canonical, title)` 创建 v2 记录并恢复标题，但只保留主目录：额外目录记入 `downgraded`（`legacy-single-directory`）与 `warnings`；旧版不恢复全局工作区顺序并给出警告。`finalizeRestoreWorkspaces` 只对本次新建的工作区按备份的可见手动顺序重排内部账目；缺少 `insertSessionBefore` 时记警告而不是静默跳过。已存在的工作区不重建、不改标题/资源/位置。
+- **合并（`mergeLogs`/`mergeSessions`）**：`environment/change` 加入 `MERGE_DROP_TYPES`，所有参与者（包括目标）原有的该事件全部剔除，同时 `sessionTimeRange` 不再把它当作有效内容（不会拉长有效时间范围）。插件不手写该事件：目标为 DSH 0.4 时，新会话写入并 `attachSession` 到所选工作区的 v3 账目，由 DSH 在之后首个回合开始时按 `defaultEnvironmentId` 写入属于它的环境事件；目标为 DSH 0.3.x 时，结果日志不含该事件，仍通过旧版的 `headers`/`sessionPaths` 与工作区成员列表登记。`attachSession` 或其他登记/排序失败不再被吞掉，而是放入响应的 `warnings`。合并日志仍为 v4 双帧格式，`isSeeded:false`、`delegationDepth:0`。
+
+### 11.3 自动化检查
+
+- `npm run check`：通过（含新增 `node --check lib/compat.js`）。
+- `npm test`：**93 项全部通过**（原 88 项 + 新增 `test/compat.test.mjs` 5 项）。新增用例覆盖归档信封与 `MERGE_DROP_TYPES` 包含 `environment/change`、旧版 v2 到现代单环境模型的合成与现代多目录资源清理、0.3 目标标记 `ignorable` 且保持 `seq` 连续与引用不变并具备幂等性、0.4 目标移除标记并把环境 id 重映射到目标默认环境（再按旧版→新版往返可逆）、无新事件日志原样返回及空输入报错。
+
+### 11.4 隔离双版本端到端实测
+
+以下验证全部使用隔离的 `DSH_HOME` 与临时目录中的数据副本；使用的插件包为 v0.4.1 的未发布构建（`pack-new`）。基线是一份真实的用户会话隔离副本及其两个测试派生的克隆样本，以及一台旧版本机上的同步备份；验证中追加的 `environment/change` 事件、时间平移和额外目录均只存在于临时夹具中，不会写入真实数据。**样本限定**：由于三个被测会话是同一原始会话的克隆，有效时间范围完全相同；直接合并会被插件的业务校验以 `merge-invalid-request` 拒绝（时间范围重叠）。为了实际执行合并写盘与读取，合并验证仅在验证者自有的 home 内把克隆来源的事件时间整体平移为互不重叠的区间（会话 id、事件类型、顺序与内容不变），这是合成的合法时间线，不等于用两个真实不同时段的会话验收。
+
+#### 11.4.1 导出与导入往返（公共隔离服务：旧版 18230 / 新版 18240）
+
+1. **旧版 0.3.0-rc.5 导出 → 新版 0.4.0-alpha.1 导入。** 旧版导出包 `legacy-export.zip`：顶层 `dsh-session-manager.json` 与 `manifest.json` 均有 `formatVersion: 2`、`target: "dsh-0.4+"`、`source.family: "legacy"`、合成工作区模型（`legacy-env-c960c742d3c124c0`，单目录 `Education`），保留 `schema: 1`、`kind` 等旧字段；日志 246 个事件（无 `environment/change`）。导入新版服务返回 200：因本机已存在该 id 生成新 id `session-93ef4957-baab-4c18-8666-06d6587cf6c4`，`converted.target: "modern"`、各转换计数 0、`warnings: []`；新日志 2 帧、246 个事件。重启 DSH 0.4 后 `list` 可列出，插件可再次导出该会话。
+2. **新版含 `environment/change` 的会话导出 → 旧版 0.3.0-rc.5 导入（实际转换与读取）。** 在隔离 home-040 的导入会话副本上通过测试脚本追加一条标准 `environment/change`：`seq: 246`、`data.id = c117f0d2-5dad-4a3c-aa4f-af3219365892`（该 home 中真实 v3 工作区的默认环境 id）、不带 `ignorable`；这是为验证新版事件路径构造的样本，并非 DSH 自然运行一轮所写。重启新版服务后 `list` 可列出并成功导出 `modern-export.zip`（201,319 字节）：`source.family: "modern"`，真实 v3 工作区模型（`workspaceId de948e9e-…`、`defaultEnvironmentId c117…`、一个目录资源），日志 247 个事件、`seq` 连续、含 1 条不带 `ignorable` 的环境事件。把同一个包导入旧版服务返回 200：保留原 id，`converted: { target: "legacy", markedIgnorableEnvironmentEvents: 1, retargetedEnvironmentEvents: 0 }`、`warnings: []`；旧版写出的日志（197,822 字节）仍为 2 帧、247 个事件、`seq` 连续，唯一的环境事件变为 `{ type: "environment/change", seq: 246, data: { id: "c117…" }, ignorable: true }`。**停止并重启旧版 DSH 0.3.0-rc.5 后**，`list` 正常返回原会话与该导入会话（`titleLen: 4`、归属工作区正确、`archived: true`，共 2 条）；插件可再次导出该会话为 `legacy-roundtrip.zip`（201,267 字节）。
+3. **旧版再导出 → 新版再导入（去标记并重设目标环境）。** `legacy-roundtrip.zip` 为 `source.family: "legacy"`、合成单环境模型；日志环境事件仍带 `ignorable: true`。导回新版 home-040 返回 200：因 id 已占用生成新 id `session-94f15c3c-17c0-4f9f-b508-dfdeb24bc9b3`，`converted.target: "modern"`、`warnings: []`；新日志（197,851 字节）247 个事件、`seq` 连续，`ignorable` 已被移除，`data.id` 指向本机默认环境 `c117…`（源、目标 id 恰好相同，重设计数为 0；解除旧版标记计数为 1，最终字段为 `reactivatedEnvironmentEvents`）。新版服务 `list` 立即返回 3 条会话，均归属正确。
+4. **故障说明**：早期验证中一次诊断脚本自行用单帧重新压缩了 zstd 日志，导致 DSH 0.4 的 `list()` 因首帧不是“仅 header 行”而跳过该会话；改回插件 `encodeLog` 写出的双帧（207 字节 header 帧 + 正文帧）后，同一会话立即被列出并可导出。这是测试脚本的问题，产品写入路径始终为双帧。
+
+#### 11.4.2 合并会话（verify-merge：隔离 home 与端口 18244/18245，验证包 `pack-new`）
+
+- **DSH 0.4 合并（来源较早、排在较晚目标之前）**：返回 200、`warnings: []`、`deleted: []`；新会话 `session-acad374d-d908-43e7-ae1c-3366a342d811`，375 个事件、199,320 字节、2 帧且首帧只含 header；header `version: 4`、`isSeeded: false`、`delegationDepth: 0`、`cwd` 为所选工作区；`seq` 0..374 连续；`environment/change` 为 0（报告显示来源原有的 1 条环境事件被丢弃，`session/title` 丢弃 4 条）；只有一条新 `session/title`（标题取目标最后标题）。**重启 DSH 0.4 后 `list` 列出该会话**（`archived: false`、`workspaceId` 正确、工作区会话数 4），`export` 返回 200（203,022 字节）。
+- **DSH 0.4 合并（目标较早，常规顺序）**：返回 200、`warnings: []`；新会话 `session-d67051f8-0a63-40b8-af64-a97fe8378908`，198,875 字节、2 帧、375 个事件、`seq` 连续、环境事件 0、新标题 1 条、12 轮全部 `completed`，事件时间无倒退。最终重启后 `list` 共 6 条并包含它，`export` 200（202,797 字节）。
+- **DSH 0.3.0-rc.5 合并**（目标 `522af417…`，来源 `93ef4957…` 带 `ignorable: true` 的环境事件）：返回 200、`warnings: []`、`deleted: []`；新会话 `session-a8dd0c73-aff2-4e4c-a7d7-bef5473b52e2`，198,878 字节、2 帧、375 个事件、`seq` 连续、**`environment/change` 为 0（带 `ignorable` 的环境事件同样被剔除）**、一条新标题。**重启旧版后 `list` 共 3 条并包含它**（`workspaceId` 正确、`titleLen: 4`），旧版 `workspace.json` v2 的 `sessionIds` 已持久登记，`export` 200（202,434 字节）。
+- **新版合并结果 → 旧版 0.3 导入**：200、保留新 id、`converted.target: "legacy"`（各计数 0，无环境事件需要标记）、`warnings: []`；日志 2 帧、375 个事件、`seq` 连续。重启旧版后 `list` 共 4 条并包含它，账目已登记，`export` 200。
+- **旧版合并结果 → 新版 0.4 导入**：200、保留新 id、`converted.target: "modern"`（各计数 0）、`warnings: []`；日志 198,878 字节、2 帧、375 个事件、无环境事件。重启新版后 `list` 共 6 条并包含它，registry 仍为 v3、原默认环境 `c117…` 与环境资源保留，`export` 200。
+- **非阻断观察项（O1，原有合并引擎行为）**：当目标不是最早参与者时（较早来源排在较晚目标之前），合并结果中由目标提供并插入第一段的受保护 `system/message` 环境头只改写了 `turn/step` 坐标，仍保留它在目标中的原 `time`，导致该事件比紧随其后的第一段 `user/message` 晚约 426,144,510 ms（1 处局部倒退）。DSH 0.4 重启仍列出、导出成功，导入旧版后也识别、导出；目标较早的常规顺序与旧版合并无此现象。该行为在 v0.4.0 预发布时已存在，不是本次版本适配引入；本轮未修改合并头的事件时间语义，留待后续版本评估，特此记录。
+- **未在合并验证中覆盖**：真实 GUI 打开/继续对话（未调用模型）、两个真正不同时段的真实会话（使用克隆+时间平移）、运行中会话、多来源、自定义顺序、预设不兼容分支、`keepOriginals: false`、损坏日志。相关既有逻辑由单元测试覆盖。
+
+#### 11.4.3 同步备份与还原（verify-backup：隔离 home 与端口 18246–18249，使用 `onedrive` provider 并把 `DSH_SYNC_ONEDRIVE_ROOT` 指向临时目录内的本地文件夹，不访问网络/云端）
+
+1. **旧版 0.3 备份 → 新版 0.4 全新设备还原**：旧版 `sync/backup` 返回 ok、added=2、errors=[]；`index.json` 写 `formatVersion: 2`、`format`、`target: "dsh-0.4+"`、`source.family: "legacy"`；`workspace.json` 保留旧字段并新增 `workspaceId`、`directories: [Education]`、`defaultEnvironmentId: "legacy-env-c960c742d3c124c0"`、`environments` 单目录资源；会话 zip 的 manifest 同样带信封与现代 `workspace` 模型。备份不修改事件：原会话无环境事件；旧版已有的 `ignorable: true` 环境事件原样保留。全新空 v3 的 0.4 接收 home 执行 `sync/restore`：imported=2、failed=0、conflicts=0、warnings=[]；自动创建标题为 `Education` 的 v3 工作区（新本地 id `94a62f6b…`、新默认环境 `314e145a…` 与目录资源、账目 2 条）。无环境事件的日志保持无环境事件；带 `ignorable` 的日志被移除标记并把 `data.id` 重设为接收端本地默认环境 `314e145a…`；日志双帧、首帧只含 header、`seq` 无缺口；`list` 立即与重启后均显示 2 条（标题长度 4、`archived: true`），两条均可导出。
+2. **新版 0.4 备份 → 旧版 0.3 全新设备还原**：新版备份 added=3、errors=[]；`source.family: "modern"`，工作区默认环境为真实值 `c117f0d2…`，目录资源为 `Education`；其中两条日志各保留 1 条不带 `ignorable` 的 `environment/change`。全新空的 0.3 接收 home 还原：imported=3、failed=0、conflicts=0、skipped=0；**legacy 准备分支实际执行**（`targetFamily: "legacy"`、`created: [36404dc6…]`、finalization `reordered` 同 id，没有 `legacy-registry` 早退）。旧版 registry 自动生成为 v2：`{ path: Education, title: Education, sessionIds: [3 条按备份顺序], createdAt, updatedAt }`，无 `environments` 表；归档集合 3 条；账目顺序对齐成功。接收后带环境事件的两条日志变为 `ignorable: true`，`data.id` 保留源值 `c117…`（旧版不重设环境 id），`seq`/引用未动、仍为双帧；`list` 与重启后均为 3 条（`titleLen: 4`、`archived: true`、工作区 id 正确），旧版 `export` 三条均 200。**限制如实表现**：`warnings` 只有一条 `workspace order is not restored on DSH 0.3.x`（旧版无全局工作区排序 API；此备份只有一个工作区，故无顺序影响）；`titled: []` 是因为 `registry.create(dir, title)` 已直接写入标题，`ordered: []` 只有 modern 分支使用。
+3. **旧 schema1 备份兼容**：把新备份派生为不含任何新字段的旧格式样本（`index.json` 只有 `schema/updatedAt/sessions`；`workspace.json` 只有 `schema/workspaceKey/title/path/sessions`；会话 zip manifest 移除信封与 `workspace`；日志字节不动）。只读 `readIndex/readPreferences/syncStatus` 正常；全新 0.4 接收 home 实际还原 imported=2、failed=0、warnings=[]，创建 v3 工作区 `ffdce0e4…` 与默认环境 `89334950…` + 目录资源；`ignorable: true` 被移除且 `data.id` 重设为本机默认环境；`list` 2 条、导出成功。该样本是由新归档派生的旧格式，不是历史上由 v0.3.x 插件真实产出的文件。
+4. **多目录工作区（附加）**：在隔离 home-b040-multi 的默认环境中追加第二个测试目录后备份（`source.family: "modern"`，`directories` 与资源各 2 条）。全新 0.4 接收 home 还原：`preparation.resourcesRestored` 记录两个有序目录 `[Education, extra-dir]`、`downgraded: []`、`warnings: []`；registry 中默认环境（新本地 id）实际写入两个 `dir` 资源，`list` 显示 `directoryCount: 2`，三条会话的环境事件 `data.id` 均指向本地新默认环境。全新 0.3 接收 home 还原：imported=3、failed=0；`downgraded` 记录 `{ reason: "legacy-single-directory", kept: Education, dropped: [extra-dir] }`，`warnings` 两条（跳过额外目录、工作区顺序不恢复）；v2 registry 保留主目录 `Education`、标题与 3 条账目，三条会话均可 `list`（`titleLen: 4`）并成功导出，环境事件均带 `ignorable: true`。
+5. **备份验证未覆盖的范围**：仅使用 `onedrive` 同步 provider 与临时本地文件夹根，未访问真实 OneDrive 云端或凭据；Git provider 未在本轮单独做端到端重测（两 provider 共用同一打包/转换代码，既有单元测试覆盖 Git 流程）；未重测增量/更新/冲突/`deleteMode`/`restoreDeleted`/回退工作区/`forcePreferences: true` 覆盖等分支；无附件实体可核对（隔离副本没有 `attachments`，manifest 记录了 1 项缺失附件，不阻断）；客户端传入的是空视图，自定义手动顺序与置顶仅验证了 `pinnedApplication` 成功；未测试归档目录缺失的 `missing-directories` 分支。
+6. **旧版可排序性的结论**：DSH 0.3.0-rc.5 的注册表在本轮实际可通过 `create(path, title)` 创建带标题的 v2 工作区，内部账目可用 `insertSessionBefore` 对齐，但全局工作区顺序无法恢复（插件会写入警告）；新版本不会谎称已恢复。
+
+### 11.5 已知限制与边界
+
+- **合并日志的一处局部时间倒退（O1，既有行为）**：当目标不是最早参与者时，受保护的 `system/message` 环境头被插入第一段后只重写 `turn/step`，仍保留原目标的 `time`，可能晚于紧随其后的第一段用户消息（本轮实测 1 处）。DSH 0.4 与 0.3 都能列出并导出这种合并结果，但它是已知瑕疵；后续版本应把该头事件的时间改为宿主步骤时间。
+- **验证样本边界**：本轮端到端验证使用隔离 home 与真实会话的副本；合并使用的来源是对同一会话的时间平移派生样本，多目录与额外环境事件为测试夹具；没有调用真实模型续聊合并后的会话，也没有触碰真实 OneDrive 云端、Git 远端或真实用户 `~/.dsh`。发布后如需把这些场景用作强验收，应另用两台真实设备、不同时间段的会话与真实云端同步复测。
+- 版本转换针对 DSH 0.4 相对 0.3.x 已确认的唯一新增必需持久化事件 `environment/change`；未来 0.4.x 若再引入旧版不认识的必需事件，需要新的适配。未知数据不会被猜测或静默丢弃。
+- 降级到 DSH 0.3.x 时只有单目录 v2 工作区可用：归档默认环境的首个目录成为 `path`，其余目录被降级跳过并在报告中列明；环境 id 所代表的模型/额外可写根等上下文不被旧版理解。`environment/change` 在旧版中被保留为不解释的 `ignorable` 记录，旧版不据此切换环境；会话归属按旧版工作区规则登记。
+- 还原到 DSH 0.3.x 不恢复工作区全局顺序；内部账目顺序需要旧版实体提供 `insertSessionBefore`，否则记录警告并保持导入顺序。还原到 DSH 0.4 的标题、顺序、多目录恢复仅在本次新建工作区时执行；已存在的工作区保留本机标题与顺序。
+- 新归档仍保留旧字段供旧读取器识别结构，但旧插件（v0.3.3 及更早）没有事件转换层：用它们导入 `modern` 归档时，含无 `ignorable` 的 `environment/change` 日志会被旧版 DSH 拒绝或出现不一致。跨版本迁移请统一使用 v0.4.1 或更新插件；旧版 DSH 0.3.x 安装本插件即可，不再发布 v0.3.4。插件不会修改 DSH 本体，也不会在后台自动降级本机现有数据。
+- 合并不会继承原环境事件，也不会手写环境事件；DSH 0.4 的结果会话在下一轮开始前日志里没有 `environment/change`（这是合法历史状态）。若 `attachSession` 在 0.4 上失败，新日志已写入磁盘但账目可能未登记，响应会把原因列入 `warnings`，需要据此排查。
+- 未支持非 JSONL（SQLite）后端；Git 与 OneDrive 两种同步 provider 共用同一套打包/转换引擎，本轮隔离验证覆盖情况见 11.4 与上方说明。OneDrive 自动同步、真实云盘上传与真实用户工作区未在本轮重新触碰；全部验证只在临时目录与隔离 home 内进行。
