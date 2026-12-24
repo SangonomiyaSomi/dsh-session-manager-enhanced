@@ -409,7 +409,8 @@ test('refuses unsupported or malformed registries without touching them', async 
     ['invalid json', '{ not json', 'invalid-json'],
     ['non-object document', '[]', 'foreign-unit'],
     ['foreign unit', JSON.stringify({ unit: { name: 'other', version: 2 }, global: {}, tables: {} }), 'foreign-unit'],
-    ['future unit version', JSON.stringify({ unit: { name: 'workspace', version: 3 }, global: {}, tables: { workspaces: {} } }), 'unsupported-unit-version-3'],
+    ['future unit version', JSON.stringify({ unit: { name: 'workspace', version: 5 }, global: {}, tables: { workspaces: {} } }), 'unsupported-unit-version-5'],
+    ['v3 without environments table', JSON.stringify({ unit: { name: 'workspace', version: 3 }, global: {}, tables: { workspaces: {} } }), 'environments-table-missing'],
     ['missing table', JSON.stringify({ unit: { name: 'workspace', version: 2 }, global: {}, tables: {} }), 'workspaces-table-missing'],
     ['non-array sessionIds', JSON.stringify(workspaceRecord('oops')), 'unexpected-workspace-record:ws-bad'],
     ['non-string session id', JSON.stringify(workspaceRecord([7])), 'unexpected-workspace-record:ws-bad'],
@@ -482,4 +483,57 @@ test('runs the startup repair at most once per process and keeps its report', as
   assert.equal(getStartupRepairReport(), first)
   assert.deepEqual(await readFile(original.path), repairedBytes)
   assert.deepEqual(await storagesEntries(home), ['workspace.json', FIXED_BACKUP])
+})
+
+test('repairs duplicate accounting in a DSH 0.4 workspace unit v3 with multi-directory environments', async (t) => {
+  const { root, home, alpha, beta } = await makeHome(t)
+  const extra = join(root, 'work', 'extra')
+  await mkdir(extra, { recursive: true })
+  // The session now works in the second directory of the alpha workspace.
+  await writeSessionLog(home, extra, SESSION_A)
+  const wsAlpha = 'ws-alpha-v3'
+  const wsBeta = 'ws-beta-v3'
+  const envAlpha = 'env-alpha-v3'
+  const envBeta = 'env-beta-v3'
+  const doc = {
+    unit: { name: 'workspace', version: 3 },
+    global: { initialized: true, workspaceIds: [wsAlpha, wsBeta], archivedSessionIds: ['session-archived'], pinnedSessionIds: [SESSION_A] },
+    tables: {
+      workspaces: {
+        [wsAlpha]: { title: '旧名称', defaultEnvironmentId: envAlpha, sessionIds: [SESSION_A, SESSION_A], createdAt: 'x', updatedAt: 'y' },
+        [wsBeta]: { title: '新名称', defaultEnvironmentId: envBeta, sessionIds: [SESSION_A], createdAt: 'x', updatedAt: 'y' },
+      },
+      environments: {
+        [envAlpha]: { resources: [{ kind: 'dir', path: alpha }, { kind: 'dir', path: extra }], createdAt: 'x', updatedAt: 'y' },
+        [envBeta]: { resources: [{ kind: 'dir', path: beta }], createdAt: 'x', updatedAt: 'y' },
+      },
+    },
+    extraSection: { keep: true },
+  }
+  const file = join(home, 'storages', 'workspace.json')
+  await mkdir(dirname(file), { recursive: true })
+  const raw = `${JSON.stringify(doc, null, 2)}\n`
+  await writeFile(file, raw, 'utf8')
+
+  const report = repairWorkspaceAccounting({ home, now: FIXED_NOW })
+  assert.equal(report.status, 'repaired')
+  assert.equal(report.changed, true)
+  assert.equal(report.repaired.length, 1)
+  assert.equal(report.repaired[0].keptWorkspaceId, wsAlpha)
+  assert.equal(report.repaired[0].removedDuplicatesFromKept, 1)
+  assert.deepEqual(report.unresolved, [])
+  assert.equal(await readFile(report.backupFile, 'utf8'), raw)
+  const after = await readJson(file)
+  assert.equal(after.unit.version, 3)
+  assert.deepEqual(after.tables.workspaces[wsAlpha].sessionIds, [SESSION_A])
+  assert.deepEqual(after.tables.workspaces[wsBeta].sessionIds, [])
+  assert.equal(after.tables.workspaces[wsAlpha].title, '旧名称')
+  assert.deepEqual(after.tables.environments, doc.tables.environments)
+  assert.deepEqual(after.global.pinnedSessionIds, [SESSION_A])
+  assert.deepEqual(after.global.archivedSessionIds, ['session-archived'])
+  assert.deepEqual(after.extraSection, { keep: true })
+
+  const again = repairWorkspaceAccounting({ home, now: FIXED_NOW })
+  assert.equal(again.status, 'clean')
+  assert.equal(again.changed, false)
 })
