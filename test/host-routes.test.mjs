@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict'
-import { mkdtemp, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, mkdir, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises'
 import { basename, join } from 'node:path'
 import { tmpdir } from 'node:os'
 import test from 'node:test'
+import { randomUUID } from 'node:crypto'
 import {
   apply,
   decodeLog,
@@ -277,6 +278,8 @@ test('host routes move, archive, export, import and delete real logs', async (t)
   assert.equal(imported.json.sessions.length, 1)
   const importedId = imported.json.sessions[0].sessionId
   assert.notEqual(importedId, 's-one')
+  // The legacy id gets the required prefix instead of a bare random UUID.
+  assert.equal(importedId, 'session-s-one')
   const importedLog = (await host.listLogs()).find(entry => entry.header.id === importedId)
   assert.ok(importedLog, 'imported log exists')
   assert.equal(importedLog.header.cwd, workspaceA)
@@ -302,6 +305,163 @@ test('host routes move, archive, export, import and delete real logs', async (t)
   const missing = await host.call('move', { ids: ['s-one'], targetPath: join(root, 'nope') })
   assert.equal(missing.status, 404)
   assert.equal(missing.json.error.code, 'target-not-exists')
+})
+
+test('host move detaches the old workspace when its sessionIds getter is path-filtered (issue #2)', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'dsme-issue2-'))
+  const workspaceA = join(root, 'workspace-a')
+  const workspaceB = join(root, 'workspace-b')
+  const workspaceC = join(root, 'workspace-c')
+  for (const path of [workspaceA, workspaceB, workspaceC]) await mkdir(path, { recursive: true })
+  const canonicalA = await realpath(workspaceA)
+  const canonicalB = await realpath(workspaceB)
+  const canonicalC = await realpath(workspaceC)
+  const host = makeHost(root, [canonicalA, canonicalB, canonicalC])
+  t.after(async () => { await rm(root, { recursive: true, force: true }) })
+  const sessionId = 'session-11111111-1111-4111-8111-111111111111'
+  await writeSession(root, { type: 'session', version: 4, id: sessionId, cwd: canonicalA, createdAt: 1, isSeeded: false, delegationDepth: 0 })
+
+  const entityA = host.registry.get(canonicalA)
+  const entityB = host.registry.get(canonicalB)
+  const entityC = host.registry.get(canonicalC)
+  const calls = { attach: [], detach: [] }
+  for (const entity of [entityA, entityB, entityC]) {
+    // DSH WorkspaceEntity keeps persisted membership in `record` and exposes a
+    // getter filtered by sessionPaths (candidateMatches). The old plugin used
+    // that getter to decide whether to detach, which skipped the old workspace
+    // once sessionPaths already pointed at the destination.
+    entity.record = { path: entity.path, sessionIds: entity === entityA ? [sessionId] : [] }
+    Object.defineProperty(entity, 'sessionIds', {
+      configurable: true,
+      get() { return this.record.sessionIds.filter(id => host.registry.sessionPaths.get(id) === this.record.path) },
+    })
+    entity.attachSession = async function attachSession(id) {
+      calls.attach.push({ workspace: this.id, id })
+      if (!this.record.sessionIds.includes(id)) this.record.sessionIds = [...this.record.sessionIds, id]
+    }
+    entity.detachSession = async function detachSession(id) {
+      calls.detach.push({ workspace: this.id, id })
+      if (this.record.sessionIds.includes(id)) this.record.sessionIds = this.record.sessionIds.filter(value => value !== id)
+    }
+  }
+  host.registry.sessionPaths.set(sessionId, canonicalA)
+  assert.deepEqual(entityA.sessionIds, [sessionId])
+
+  const moved = await host.call('move', { ids: [sessionId], targetPath: canonicalB })
+  assert.equal(moved.status, 200)
+  const result = moved.json.results[0]
+  assert.equal(result.ok, true)
+  assert.equal(result.value.warnings, undefined)
+  assert.equal(result.value.to, canonicalB)
+  // The persisted records must account the session only in the destination.
+  assert.deepEqual(entityA.record.sessionIds, [])
+  assert.deepEqual(entityB.record.sessionIds, [sessionId])
+  assert.deepEqual(entityC.record.sessionIds, [])
+  assert.deepEqual(entityA.sessionIds, [])
+  assert.deepEqual(entityB.sessionIds, [sessionId])
+  assert.equal(host.registry.sessionPaths.get(sessionId), canonicalB)
+  // Every non-target workspace receives the idempotent detach call.
+  assert.ok(calls.attach.some(call => call.workspace === entityB.id && call.id === sessionId))
+  assert.ok(calls.detach.some(call => call.workspace === entityA.id && call.id === sessionId))
+  assert.ok(calls.detach.some(call => call.workspace === entityC.id && call.id === sessionId))
+  // Simulate DSH WorkspaceRegistry.validateStoredState's duplicate-accounting check.
+  const owners = new Map()
+  for (const entity of [entityA, entityB, entityC]) {
+    for (const id of entity.record.sessionIds) owners.set(id, [...(owners.get(id) || []), entity.id])
+  }
+  assert.deepEqual(owners.get(sessionId), [entityB.id])
+
+  const log = (await host.listLogs()).find(entry => entry.header.id === sessionId)
+  assert.equal(log.header.cwd, canonicalB)
+  assert.ok(log.logPath.includes(projectKey(canonicalB)))
+  const again = await host.call('move', { ids: [sessionId], targetPath: canonicalB })
+  assert.equal(again.json.results[0].ok, false)
+  assert.equal(again.json.results[0].error.code, 'already-in-workspace')
+})
+
+test('host import normalizes ids and removes subagent markers (issue #1)', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'dsme-issue1-'))
+  const workspaceA = join(root, 'workspace-a')
+  const workspaceB = join(root, 'workspace-b')
+  for (const path of [workspaceA, workspaceB]) await mkdir(path, { recursive: true })
+  const canonicalA = await realpath(workspaceA)
+  const canonicalB = await realpath(workspaceB)
+  const host = makeHost(root, [canonicalA, canonicalB])
+  t.after(async () => { await rm(root, { recursive: true, force: true }) })
+
+  const legacyId = randomUUID()
+  const parentId = `session-${randomUUID()}`
+  const legacyHeader = { type: 'session', version: 4, id: legacyId, cwd: canonicalA, createdAt: 1, isSeeded: false, delegationDepth: 1, origin: 'subagent', parentSession: parentId, agentPreset: 'standard' }
+  const legacyEvents = [
+    { type: 'job/registered', seq: 0, time: 1, data: { jobId: 'job-1', owner: legacyId, sessionId: legacyId, parentSession: legacyId, request: { sessionId: legacyId }, toolCall: { owner: legacyId } } },
+    { type: 'message', seq: 1, time: 2, data: { text: `keep ${legacyId} in message text`, owner: legacyId, source: { sessionId: legacyId }, message: { source: { sessionId: legacyId } } } },
+  ].map(event => JSON.stringify(event)).join('\n') + '\n'
+  await writeSession(root, legacyHeader, legacyEvents)
+  const exported = await host.call('export', { ids: [legacyId], format: 'zip' })
+  assert.equal(exported.status, 200)
+  // Remove the source so the prefixed id is free and can be observed directly.
+  await rm(join(root, 'sessions', projectKey(canonicalA), encodeSegment(legacyId)), { recursive: true, force: true })
+
+  const imported = await host.call('import', exported.bytes, '?targetPath=' + encodeURIComponent(canonicalB))
+  assert.equal(imported.status, 200)
+  assert.equal(imported.json.ok, true)
+  assert.deepEqual(imported.json.warnings, [])
+  assert.equal(imported.json.sessions.length, 1)
+  const newId = imported.json.sessions[0].sessionId
+  assert.equal(newId, 'session-' + legacyId)
+  assert.match(newId, /^session-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/)
+
+  const entry = (await host.listLogs()).find(item => item.header.id === newId)
+  assert.ok(entry)
+  assert.equal(entry.header.version, 4)
+  assert.equal(entry.header.cwd, canonicalB)
+  assert.equal(entry.header.delegationDepth, 0)
+  assert.equal('origin' in entry.header, false)
+  assert.equal('parentSession' in entry.header, false)
+  assert.equal(entry.header.agentPreset, 'standard')
+  assert.equal(entry.header.type, 'session')
+  assert.equal(host.registry.headers.get(newId).id, newId)
+  assert.equal(host.registry.headers.has(legacyId), false)
+  assert.equal(host.registry.sessionPaths.get(newId), canonicalB)
+  assert.ok(host.registry.get(canonicalB).sessionIds.includes(newId))
+
+  const text = decodeLog(await readFile(entry.logPath), true)
+  const bodyLines = text.slice(text.indexOf('\n') + 1).trimEnd().split('\n')
+  assert.equal(bodyLines.length, 2)
+  const [job, message] = bodyLines.map(line => JSON.parse(line))
+  assert.equal(job.data.owner, newId)
+  assert.equal(job.data.sessionId, newId)
+  assert.equal(job.data.parentSession, newId)
+  assert.equal(job.data.request.sessionId, newId)
+  assert.equal(job.data.toolCall.owner, newId)
+  assert.equal(message.data.owner, newId)
+  assert.equal(message.data.source.sessionId, newId)
+  assert.equal(message.data.message.source.sessionId, newId)
+  assert.equal(message.data.text, `keep ${legacyId} in message text`)
+
+  // A prefixed id whose log is still present conflicts with the import and
+  // must be replaced by a fresh, still-prefixed session-<uuid> id.
+  const canonicalId = `session-${randomUUID()}`
+  await writeSession(root, { type: 'session', version: 4, id: canonicalId, cwd: canonicalA, createdAt: 2, isSeeded: false, delegationDepth: 2, origin: 'subagent', parentSession: parentId, agentPreset: 'standard' })
+  const exportedAgain = await host.call('export', { ids: [canonicalId], format: 'zip' })
+  assert.equal(exportedAgain.status, 200)
+  const reimported = await host.call('import', exportedAgain.bytes, '?targetPath=' + encodeURIComponent(canonicalB))
+  assert.equal(reimported.status, 200)
+  assert.equal(reimported.json.ok, true)
+  const freshId = reimported.json.sessions[0].sessionId
+  assert.match(freshId, /^session-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/)
+  assert.notEqual(freshId, canonicalId)
+  const freshEntry = (await host.listLogs()).find(item => item.header.id === freshId)
+  assert.ok(freshEntry)
+  assert.equal('origin' in freshEntry.header, false)
+  assert.equal('parentSession' in freshEntry.header, false)
+  assert.equal(freshEntry.header.delegationDepth, 0)
+  // The source log is untouched while the imported copy is registered.
+  const original = (await host.listLogs()).find(item => item.header.id === canonicalId)
+  assert.ok(original)
+  assert.equal(original.header.origin, 'subagent')
+  assert.equal(host.registry.headers.has(canonicalId), false)
+  assert.equal(host.registry.headers.get(freshId).id, freshId)
 })
 
 test('host scans and removes only orphan projection cache files', async (t) => {
