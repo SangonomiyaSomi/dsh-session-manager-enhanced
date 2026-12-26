@@ -284,9 +284,12 @@ test('merge: target, reordered multi-source merge produces C → D → B → A a
   assert.equal(result.events[headIndex + 1].data.id, 'u-session-C-1');
   assert.equal(result.report.headProvider, 'session-A');
   assert.equal(result.report.protectedHeadSeq, headIndex);
-  // only one title event, no plugin-private events, job owner rewritten to the new id
-  assert.equal(typeCount(result, 'session/title'), 1);
-  assert.equal(result.events.filter((event) => event.type.startsWith('plugin:')).length, 0);
+  // durable titles from healthy segments survive; the final title still names the merged session
+  assert.ok(typeCount(result, 'session/title') >= 1);
+  assert.equal(result.events.at(-1).data.title, result.title);
+  for (const event of result.events.filter((item) => item.type.startsWith('plugin:'))) {
+    assert.equal(JSON.stringify(event.data).includes('"sessionId":"session-'), false);
+  }
   const jobs = result.events.filter((event) => event.type === 'job/registered');
   assert.ok(jobs.length > 0);
   for (const job of jobs) assert.equal(job.data.owner, 'session-merged-test');
@@ -379,7 +382,9 @@ test('merge: selecting the preset a PTC segment actually recorded keeps its cont
   assert.ok(out.includes('SYSTEM-session-A'));
   assert.ok(out.includes('OPS-PTC-REBUILD'));
   assert.ok(!out.includes('SYSTEM-session-B'));
-  assert.equal(typeCount(result, 'agent-preset/selected'), 0);
+  // The recorded selection agrees with the chosen preset, so it is a true fact of the history and survives.
+  assert.equal(typeCount(result, 'agent-preset/selected'), 1);
+  assert.equal(result.events.find((event) => event.type === 'agent-preset/selected').data.agentPreset, 'ops-ptc');
   const segA = result.report.segments.find((segment) => segment.id === 'session-A');
   assert.equal(segA.compatible, true);
   assert.equal(segA.sourcePreset, 'ops-ptc');

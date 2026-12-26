@@ -415,3 +415,109 @@ test('host merge: overlapping session time ranges are rejected and nothing is wr
   assert.deepEqual(host.registry.get(ws).sessionIds, [])
   assert.equal(host.registry.headers.size, 0)
 })
+
+function childContext(id, parentId, createdAt, cwd, marker) {
+  return {
+    header: { type: 'session', version: 4, id, createdAt, cwd, parentSession: parentId, isSeeded: false, origin: 'subagent', delegationDepth: 1, agentPreset: 'standard' },
+    events: [
+      { type: 'subagent/descriptor', seq: 0, time: createdAt + 1, data: { version: 3, mode: 'continuable', provider: 'spawn', label: marker } },
+      { type: 'user/message', seq: 1, time: createdAt + 2, data: { role: 'user', id: 'u-' + id, content: [{ type: 'text', text: '上下文-' + marker }], source: { kind: 'user', rpcId: 'rpc-' + marker } }, surfaceOp: 'append' },
+    ],
+  }
+}
+
+test('host merge: relocates every referenced subagent context to the new parent and keeps originals intact', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'dsme-merge-subagents-'))
+  const ws = join(root, 'ws-main')
+  await mkdir(ws, { recursive: true })
+  const host = makeHost(root, [ws])
+  t.after(async () => { await rm(root, { recursive: true, force: true }) })
+  const childA = '11111111-1111-4111-8111-111111111111'
+  const childB = '22222222-2222-4222-8222-222222222222'
+  const targetId = 'session-subagent-target'
+  const sourceId = 'session-subagent-source'
+  const target = buildSession(targetId, { title: '带子智能体的目标', cwd: ws, createdAt: 2_000_000, turns: [{ user: '目标问题', reply: '目标回复' }] })
+  target.events.push({ type: 'subagent/catalog', seq: target.events.length, time: 2_000_100, data: { version: 3, childId: childA, childCreatedAt: 1_500_001, mode: 'continuable', label: '目标子代理', name: 'target-worker' } })
+  const source = buildSession(sourceId, { title: '带子智能体的来源', cwd: ws, createdAt: 1_000_000, turns: [{ user: '来源问题', reply: '来源回复' }] })
+  source.events.push({ type: 'subagent/catalog', seq: source.events.length, time: 1_000_100, data: { version: 3, childId: childB, childCreatedAt: 1_500_002, mode: 'continuable', label: '来源子代理', name: 'source-worker' } })
+  const childOne = childContext(childA, targetId, 1_500_001, ws, '目标子代理')
+  const childTwo = childContext(childB, sourceId, 1_500_002, ws, '来源子代理')
+  for (const session of [target, source, childOne, childTwo]) await writeSession(root, session)
+  const before = new Map((await host.listLogs()).map((entry) => [entry.header.id, entry.logPath]))
+  const beforeBuffers = new Map()
+  for (const [id, path] of before) beforeBuffers.set(id, await readFile(path))
+
+  const merged = await host.call('merge', { sourceIds: [sourceId], targetId, order: [sourceId, targetId], preset: 'standard', keepOriginals: true, targetPath: ws })
+  assert.equal(merged.status, 200, JSON.stringify(merged.json))
+  const created = merged.json.session
+  assert.equal(merged.json.subagents.copied, 2)
+  const contexts = new Map(merged.json.subagents.contexts.map((item) => [item.sourceId, item]))
+  assert.deepEqual([...contexts.keys()].sort(), [childA, childB].sort())
+  for (const [oldId, item] of contexts) {
+    assert.match(item.id, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/)
+    assert.notEqual(item.id, oldId)
+    assert.equal(item.parentSession, created.id)
+  }
+  assert.equal(contexts.get(childA).parentSource, targetId)
+  assert.equal(contexts.get(childB).parentSource, sourceId)
+
+  const after = await host.listLogs()
+  const newParent = after.find((entry) => entry.header.id === created.id)
+  assert.ok(newParent)
+  const catalogIds = newParent.events.filter((event) => event.type === 'subagent/catalog').map((event) => event.data.childId)
+  assert.deepEqual(catalogIds, [contexts.get(childB).id, contexts.get(childA).id])
+  for (const item of contexts.values()) {
+    const copied = after.find((entry) => entry.header.id === item.id)
+    assert.ok(copied, 'copied child is persisted: ' + item.id)
+    assert.equal(basename(join(copied.logPath, '..')), item.id)
+    assert.equal(copied.header.parentSession, created.id)
+    assert.equal(copied.header.origin, 'subagent')
+    assert.equal(copied.header.delegationDepth, 1)
+    assert.equal(copied.header.cwd, ws)
+    const body = copied.events.map((event) => JSON.stringify(event)).join('\n')
+    assert.equal(body.includes(item.sourceId), false)
+    assert.ok(body.includes(item.id))
+    assert.equal(copied.events[0].type, 'subagent/descriptor')
+  }
+  const listed = await host.call('list', {})
+  for (const item of contexts.values()) {
+    const row = listed.json.sessions.find((session) => session.id === item.id)
+    assert.ok(row, 'copied child listed: ' + item.id)
+    assert.equal(row.subagent, true)
+    assert.equal(row.parentSessionId, created.id)
+    assert.equal(row.parentExists, true)
+  }
+  for (const [id, buffer] of beforeBuffers) {
+    const current = after.find((entry) => entry.header.id === id)
+    assert.ok(current, 'original remains: ' + id)
+    assert.deepEqual(await readFile(current.logPath), buffer, 'original bytes unchanged: ' + id)
+  }
+})
+
+test('host merge: keeps an orphan catalog reference without blocking the merge', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'dsme-merge-subagent-missing-'))
+  const ws = join(root, 'ws-main')
+  await mkdir(ws, { recursive: true })
+  const host = makeHost(root, [ws])
+  t.after(async () => { await rm(root, { recursive: true, force: true }) })
+  const targetId = 'session-subagent-orphan-target'
+  const sourceId = 'session-subagent-orphan-source'
+  const target = buildSession(targetId, { title: '目录存在且日志缺失', cwd: ws, createdAt: 2_000_000 })
+  target.events.push({ type: 'subagent/catalog', seq: target.events.length, time: 2_000_100, data: { version: 3, childId: '33333333-3333-4333-8333-333333333333', childCreatedAt: 1_500_003, mode: 'continuable', label: '缺失子代理', name: 'missing-worker' } })
+  const source = buildSession(sourceId, { title: '来源', cwd: ws, createdAt: 1_000_000 })
+  await writeSession(root, target)
+  await writeSession(root, source)
+  const before = await host.listLogs()
+  const merged = await host.call('merge', { sourceIds: [sourceId], targetId, order: [sourceId, targetId], preset: 'standard', keepOriginals: true, targetPath: ws })
+  assert.equal(merged.status, 200, JSON.stringify(merged.json))
+  assert.equal(merged.json.ok, true)
+  assert.equal(merged.json.subagents.copied, 0)
+  assert.deepEqual(merged.json.subagents.unresolved, ['33333333-3333-4333-8333-333333333333'])
+  assert.equal(merged.json.warnings.filter((warning) => warning.includes('subagent catalog entries have no persisted child log')).length, 1)
+  const after = await host.listLogs()
+  assert.equal(after.length, before.length + 1)
+  for (const entry of before) assert.equal(after.find((e) => e.logPath === entry.logPath)?.sizeBytes, entry.sizeBytes)
+  const parent = after.find((entry) => entry.header.id === merged.json.session.id)
+  assert.ok(parent)
+  assert.deepEqual(parent.events.filter((event) => event.type === 'subagent/catalog').map((event) => event.data.childId), ['33333333-3333-4333-8333-333333333333'])
+})

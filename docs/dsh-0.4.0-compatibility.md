@@ -328,3 +328,30 @@ v0.2.6 至 v0.4.1 为了排除 DSH 的临时“新建会话”占位，把所有
 - **验证环境与样本边界**：端到端验证使用只读复制的 114 条真实用户数据隔离副本（固定快照，非实时真实数据）、沙盒 OneDrive 根目录与临时解包的官方 alpha.2 运行时；未连接真实云端、未操作 Git 远端、未向真实 `~/.dsh` 或 OneDrive 目录写入。副本不含附件实体，因此未回归附件上传/还原与 alpha.2 图片逻辑坐标字段。没有 `formatVersion` 的旧 schema1 备份本轮未重新跑实机，旧备份读取逻辑保留并仍由既有单元测试覆盖；Git provider 的跨版本实测沿用 v0.4.1 记录，其转换与保留代码共用。
 - **前端新开关的验收范围**：默认隐藏、显示开关、空态与计数文案已通过 `node --check` 与 `test/client.test.mjs` 的无浏览器 VM 冒烟/纯函数断言；未在真实 DSH Web/Desktop 浏览器中点击或做截图视觉回归。隔离端到端验证使用更新前端之前的测试包 `pack-test2`，因此其结果验证的是后端存储/转换/归属数据与既有页面渲染契约，不等同于已完成新开关的 GUI 验收。
 - **仍需后续验证的 alpha.2 增量**：原生全文搜索在还原/删除/合并后的对账延迟、后台标签页/长会话滚动/输入流畅度、右侧 dock 与插件 `shell.overlay` 弹窗的层叠关系、草稿结构化字段（引用/引文/命令）在草稿救援中的保真、`coordinateSpace` 图片引用跨版本导入，以及真实 `0.3.0-rc.5` 对未知可选嵌套字段的容忍度；这些不阻断本轮已实测的备份/还原/归属/删除流程，但需要在相应场景中另行验收。
+
+## 十三、v0.4.3：会话合并保留面板信息与致歉
+
+### 13.1 致歉与问题根因
+
+v0.4.0–v0.4.2 的合并引擎把“不继承的私有状态”处理成了无条件丢弃：除 `session/title` 外，全部 `plugin:*`、`subagent/catalog`、`goal/change`、`todo/write`、`team/mode`、`deliverables/presented`、`command/run`、`command/done`、`approval/*` 等都没有进入新会话。对话上下文保留了下来，但 DSH 原生会话面板的“变更请求”“子智能体”“时间线”等依赖的持久化记录全部为空，导致存档看起来还在、信息却消失。问题源于此前对“只保留对话”的过度简化与验证不足，我们诚恳致歉。
+
+归档核查确认至少六个历史合并结果受影响：Windows TTB、DSH 诊断、增强会话管理插件、ZZZGG、DeepSeekCHAN 与本机产生的“我心永恒”。它们保留了大量 `timeline_*` 工具调用，归档缓存中的时间线与 Forge 绑定却全为空；归档没有合并前的完整来源日志或旧备份，因此这些已丢失记录不能自动找回。
+
+### 13.2 v0.4.3 的修复范围
+
+- `lib/merge.js` 仅在受控范围内继续丢弃：`session/end-seed`、`environment/change`、`session-log-deepseek/*`、与最终预设不一致的 `agent-preset/selected`。其余上述信息类事件以及源会话前缀里的 `subagent/catalog` 和 `plugin:*` 保留。
+- 对保留的插件记录重写 `sessionId`、`contextSeq`、`report.contextSeq`、`requestSeq` 等引用；普通 `seq`、turn、step 与消息引用仍按原合并引擎重排。有效时间范围仍不含元记录。
+- **子智能体上下文成组迁移**：首轮原生验收发现仅保留 `subagent/catalog` 时，条目能列出但点击会报 `subagent/not-found`。修复后 `mergeSessions` 在写入新合并结果前，为 `subagent/catalog` 指向的每条子日志生成新的裸 UUID，读取原日志并把 `header.id`、正文中出现的自身标识与 `header.parentSession` 改为新标识/新父；子日志保留 `origin: subagent`、`delegationDepth`、`agentPreset`、`cwd`、标签及全部事件，写入原 `cwd` 对应的项目目录。同时把新父日志目录事件的 `data.childId` 改为新标识，返回结果增加 `subagents: { copied, contexts }`（含源子标识、新标识、原父与新父）。原父会话和原子日志保持原字节不动；取消保留原会话时，因为原父自己的子日志仍引用它，仍保留原父并记 warning。
+- **原本缺失的目录条目容忍保留**：真实源 `53b38368…` 的 23 条 catalog 引用经隔离验收确认均无对应持久化子日志，是旧数据中已存在的孤儿目录。强制拒绝会阻断正常合并，因此实现改为：找不到对应 `subagent` 行、`locateSession` 失败或头部不是 `origin: subagent` 的条目跳过复制、保留原目录内容与原 `childId`，记入 `warnings` 与 `subagents.unresolved`；其余有真实日志的子上下文继续成组复制。新增宿主回归测试覆盖两条父子会话的复制、新标识与目录改写、原文件字节不变、列表归属正确，以及孤儿目录不阻断写入并得到 warning。
+- “自动操作应用”是 CUA 内存态，不在保留范围。旧合并自动恢复功能按用户决定取消；已丢失且无来源的内容不伪造、不声称恢复。
+
+### 13.3 验证与限制
+
+- 自动化：`npm test` 与 `npm run check` 通过；新增 `test/merge-preserve.test.mjs` 覆盖合并对历史标题、时间线、Forge 绑定等其他持久记录、不同预设裁剪与引用重写的处理。
+- 真实隔离验证：对真实 `.dsh` 的临时副本两次调用新合并，得到 `session-c87268d5…`（22292 事件，保留 timeline tree 124、request 107、report 99、catalog 23、历史标题 14、title-llm 2、goal/change 26、todo/write 3、team/mode 1、deliverables/presented 5、web-search 14、agent/inbox/spliced 233 等，210 项引用有效）与 `session-af4d43e0…`（2729 事件，保留 Forge binding 1、timeline tree 16、request 20、report 18、failure 1，42 项引用有效）；禁止类型为 0，`seq` 连续。DSH 0.3.0-rc.5 隔离服务重启后两条新结果均被列出且 `formatStatus: current`。临时服务、副本与含令牌日志已清理，真实日志未改。
+- **原生界面验收（修复后复验通过，带样本条件）**：首轮发现，仅保留 `subagent/catalog` 时，来源 `53b38368…` 的 23 条目录能列出但点击报 `subagent/not-found`；复验确认这些目录引用本来就没有对应的持久化子日志，是历史孤儿。于是实现改为容忍孤儿（保留目录、原样 `childId`、给出 warning），而真实存在的子上下文按上文成组迁移。最终用 DSH 0.3.0-rc.5 + 官方 `timeline`／`forge` bundle、真实数据隔离副本复测：
+  - **子智能体迁移与点击入口（NEW1 `session-f89f2540…`，target“我心永恒”`c61e78c3…`，source `480213bc…` REA 部署插件 2）**：HTTP 200，`subagents.copied=88`、`unresolved=0`、`warnings=[]`；新结果 13,178 事件。新增 1 个新父文件与 88 份子日志副本，均在 Vibe Coding 项目下各自的新裸 UUID 目录。88/88 的目录名、`header.id`、目录新 `childId` 一致；`parentSession`=新父 id、`cwd` 不变、其余 header 字段不变；88/88 正文等于原文把旧 childId 全量替换为新 id（85 份共替换 1,488 处，3 份原文不含旧 id），事件数保持，新正文旧 id 残留 0。原父及 88 份原子日志哈希不变。隔离 DSH 重启后 API 列出新结果及名下 88 条子行；原生右侧面板显示“子智能体 88 共 88 项”并可展开；点击“精读心海官方文本考据”（新 id `ca7b7893-…`）约 4.1 秒打开真实历史，面包屑为“我心永恒 / 精读心海官方文本考据”，显示完成状态“已完成，用时 6分34秒”与实际交付内容，未出现 `subagent/not-found`。子历史页显示 DSH 原生提示“状态已停止更新／Git 与变更请求信息可能已过时／重试”，不阻断查阅。
+  - **时间线（同一 NEW1）**：原生面板可见“打开任务树”并成功打开 `.dsh-timeline` 的“时间线／任务树与定时报告”视图，显示任务树、报告 2、进度 93.75%、6/7 完成。该新结果的变更请求分区为空，这与原始 `c61e` 对照一致（旧合并已丢失 Forge 数据，新合并无法凭空产生），不是回归。
+  - **变更请求（NEW2 `session-edda930b…`，target `53b38368…`，source `ea54bc17…` 工程伦理）**：HTTP 200，`subagents.copied=0`、`unresolved=23`（与原孤儿目录同序全等）、`warnings` 有 1 条说明；新结果 22,433 事件，新父仅新增 1 个文件，无任何孤儿副本目录或子日志。原生右侧面板中“变更请求”显示 7 条（3 条 GitHub PR 及“显示其余 4 个”），同屏列出保留的 23 条历史子智能体目录（未复制、未点击；这些旧条目原本就无历史可打开）。该样本中无可见任务树，因为两个来源并未带来可保留的时间线状态。
+  - **说明**：变更请求与时间线的正向证据分别来自 NEW2 与 NEW1，没有在同一个真实样本中同时出现；两项均在同一 DSH 0.3.0-rc.5 真实原生界面、真实数据隔离副本中验证。校验脚本 245 项断言全通过、0 失败，两次合并后隔离副本原始 113/113 个文件（22 顶层 + 91 子日志）字节与 SHA-256 完全不变；Web UI 在合并前自行创建的空草稿不计为合并产物。自动化测试为 100 项通过。
+  - **尚未验证**：DSH 0.4.x 上的合并与原生界面复测；让已迁移子智能体继续执行新任务；附件等非日志资产；旧版已丢失且无来源的数据仍不可恢复。
