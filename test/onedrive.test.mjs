@@ -157,6 +157,58 @@ async function writeTitledSession(machine, id, texts, titles) {
   return dir
 }
 
+// A realistic subagent context: no session/title event, origin subagent, a
+// parent link and the durable descriptor DSH uses to identify the child.
+async function writeSubagentSession(machine, id, parentId, label, texts = ['subagent task']) {
+  const dir = join(machine.sessions, projectKey(machine.workspace), encodeSegment(id))
+  await mkdir(dir, { recursive: true })
+  const lines = [JSON.stringify({
+    type: 'session',
+    version: 4,
+    id,
+    cwd: machine.workspace,
+    createdAt: '2026-01-02T00:00:00.000Z',
+    isSeeded: false,
+    delegationDepth: 1,
+    origin: 'subagent',
+    parentSession: parentId,
+    agentPreset: 'standard',
+  })]
+  lines.push(JSON.stringify({ type: 'subagent/descriptor', seq: 0, time: 1797000000000, data: { version: 3, mode: 'continuable', provider: 'stub-subagent', label } }))
+  let seq = 1
+  for (const text of texts) lines.push(JSON.stringify({ type: 'user/message', seq: seq++, time: 1797000000000 + seq, data: { text } }))
+  await writeFile(join(dir, 'session.jsonl.zstd'), encodeLog(lines.join('\n') + '\n', true))
+  return dir
+}
+
+// Test stand-in for the host's preserve-subagent restore path: a subagent
+// archive keeps its header lineage, is written into the target workspace
+// bucket and is never added to that workspace's durable account list.
+async function importPreservingSubagent(machine, buffer, target) {
+  const entries = readArchive(buffer)
+  const manifestEntry = entries.find(entry => entry.name === 'session/manifest.json')
+  assert.ok(manifestEntry, 'package has a manifest')
+  const manifest = JSON.parse(manifestEntry.data.toString('utf8'))
+  if (manifest.subagent !== true) return importFromZip(machine, buffer, target)
+  const logEntry = entries.find(entry => entry.name === 'session/' + manifest.logName)
+  assert.ok(logEntry, 'package has the session log')
+  const compressed = manifest.logName.endsWith('.zstd')
+  const plain = decodeLog(logEntry.data, compressed)
+  const newline = plain.indexOf('\n')
+  const parsedHeader = JSON.parse(plain.slice(0, newline))
+  assert.equal(parsedHeader.origin, 'subagent')
+  assert.equal(parsedHeader.parentSession, manifest.parentSession)
+  const nextHeader = { ...parsedHeader, cwd: target }
+  const dir = join(machine.sessions, projectKey(target), encodeSegment(parsedHeader.id))
+  await mkdir(dir, { recursive: true })
+  await writeFile(join(dir, manifest.logName), encodeLog(JSON.stringify(nextHeader) + plain.slice(newline), compressed))
+  return {
+    ok: true,
+    sessions: [{ sessionId: parsedHeader.id, cwd: target, logName: manifest.logName, archived: false, subagent: true, parentSessionId: parsedHeader.parentSession, delegationDepth: parsedHeader.delegationDepth }],
+    drafts: [],
+  }
+}
+
 async function appendUserTitle(machine, id, title) {
   const dir = await findSessionDir(machine, id)
   const raw = await readFile(join(dir, 'session.jsonl.zstd'))
@@ -816,4 +868,227 @@ test('OneDrive: status, saved configuration and the offline backup CLI use the O
   const tested = await testConnection((await readConfig(file, A.env)), { env: A.env })
   assert.equal(tested.initialized, true)
   assert.equal(tested.remoteSessions, 1)
+})
+
+test('OneDrive: untitled subagent contexts are backed up beside their parent and restored with lineage', async (t) => {
+  const { repo, A, B } = await setupCloud(t)
+  const cfgA = oneDriveConfig(repo)
+  await writeSession(A, 'session-parent', 'parent working')
+  await writeTitledSession(A, 'session-blank', ['provisional placeholder'], [])
+  await writeTitledSession(A, 'session-empty-title', ['draft'], ['   '])
+  await writeSubagentSession(A, '7ffda79f-0000-4000-8000-0000000000c1', 'session-parent', '核对上下文')
+  await writeRegistry(A, ['session-parent', 'session-blank', 'session-empty-title'], [], ['session-parent'])
+  const mirror = await saveLocalPreferencesFromView({
+    groupBy: 'workspace', orderBy: 'manual', groupExpansion: {}, archivedFilter: 'default',
+    sessionOrderByAccount: {
+      w1: ['7ffda79f-0000-4000-8000-0000000000c1', 'session-parent', 'session-blank', 'session-empty-title'],
+      '': ['7ffda79f-0000-4000-8000-0000000000c1', 'session-blank'],
+      __flat_session_order__: ['7ffda79f-0000-4000-8000-0000000000c1', 'session-parent', 'session-blank', 'session-empty-title'],
+    },
+  }, A.env)
+  assert.ok(mirror.snapshot.accounts.flat.includes('7ffda79f-0000-4000-8000-0000000000c1'), 'the raw mirror may mention a subagent id')
+
+  const scan = await scanLocalSessions({ sessionsRoot: A.sessions, dshHome: A.home, env: A.env })
+  const scanned = new Map(scan.sessions.map(session => [session.id, session]))
+  assert.equal(scanned.get('session-parent').titled, true)
+  assert.equal(scanned.get('session-parent').subagent, false)
+  const scannedChild = scanned.get('7ffda79f-0000-4000-8000-0000000000c1')
+  assert.equal(scannedChild.titled, false)
+  assert.equal(scannedChild.subagent, true)
+  assert.equal(scannedChild.origin, 'subagent')
+  assert.equal(scannedChild.parentSessionId, 'session-parent')
+  assert.equal(scannedChild.delegationDepth, 1)
+  assert.equal(scannedChild.subagentLabel, '核对上下文')
+  assert.equal(scannedChild.workspacePath, scanned.get('session-parent').workspacePath)
+  assert.equal(scannedChild.workspaceKey, scanned.get('session-parent').workspaceKey)
+  assert.equal(scannedChild.workspaceModel.workspaceId, 'w1')
+  assert.equal(scanned.get('session-blank').subagent, false)
+
+  const first = await runBackup(cfgA, backupOptions(A))
+  assert.equal(first.ok, true, JSON.stringify(first.errors))
+  assert.equal(first.counts.added, 2)
+  assert.equal(first.counts.subagentContexts, 1)
+  assert.equal(first.counts.untitledExcluded, 2)
+  assert.equal(first.counts.removedUntitled, 0)
+  assert.equal(first.preferences.synced, true)
+  assert.equal(first.preferences.pinned, 1)
+  let index = await readIndex(repo, 'onedrive')
+  assert.deepEqual(Object.keys(index.sessions).sort(), ['7ffda79f-0000-4000-8000-0000000000c1', 'session-parent'])
+  const childEntry = index.sessions['7ffda79f-0000-4000-8000-0000000000c1']
+  const parentEntry = index.sessions['session-parent']
+  assert.equal(childEntry.subagent, true)
+  assert.equal(childEntry.titled, false)
+  assert.equal(childEntry.title, null)
+  assert.equal(childEntry.origin, 'subagent')
+  assert.equal(childEntry.parentSessionId, 'session-parent')
+  assert.equal(childEntry.delegationDepth, 1)
+  assert.equal(childEntry.workspaceKey, parentEntry.workspaceKey)
+  assert.equal(childEntry.archived, false)
+
+  const childZip = readArchive(await readFile(join(repo, ...childEntry.archivePath.split('/'))))
+  const childManifest = JSON.parse(childZip.find(entry => entry.name === 'session/manifest.json').data.toString('utf8'))
+  assert.equal(childManifest.subagent, true)
+  assert.equal(childManifest.titled, false)
+  assert.equal(childManifest.title, null)
+  assert.equal(childManifest.origin, 'subagent')
+  assert.equal(childManifest.parentSession, 'session-parent')
+  assert.equal(childManifest.delegationDepth, 1)
+  assert.equal(childManifest.agentPreset, 'standard')
+  assert.equal(childManifest.formatVersion, 2)
+  assert.equal(childManifest.logName, 'session.jsonl.zstd')
+  const childLog = decodeLog(childZip.find(entry => entry.name === 'session/session.jsonl.zstd').data, true)
+  const childEvents = childLog.split('\n').slice(1).filter(Boolean).map(line => JSON.parse(line))
+  assert.equal(childEvents[0].type, 'subagent/descriptor')
+  assert.equal(childEvents[0].data.label, '核对上下文')
+  assert.equal(childEvents.some(event => event.type === 'session/title'), false)
+  assert.equal(JSON.parse(childLog.split('\n')[0]).origin, 'subagent')
+
+  const workspaceManifest = JSON.parse(await readFile(join(repo, 'workspaces', parentEntry.workspaceKey, 'workspace.json'), 'utf8'))
+  assert.deepEqual(workspaceManifest.sessions, ['session-parent'])
+  assert.deepEqual(workspaceManifest.subagentSessions, ['7ffda79f-0000-4000-8000-0000000000c1'])
+  assert.equal(workspaceManifest.formatVersion, 2)
+
+  // A subagent context is not a sidebar row: it must not enter pins or manual
+  // orders, even though its log is now part of the backup.
+  let shared = await readPreferences(repo, 'onedrive')
+  assert.deepEqual(shared.pinnedSessionIds, ['session-parent'])
+  assert.deepEqual(shared.accounts.flat, ['session-parent'])
+  assert.deepEqual(shared.accounts.ungrouped, [])
+  const accountArrays = [...Object.values(shared.accounts.workspaces).map(account => account.sessionIds)]
+  assert.equal(accountArrays.some(ids => ids.includes('7ffda79f-0000-4000-8000-0000000000c1') || ids.includes('session-blank') || ids.includes('session-empty-title')), false)
+  assert.equal(JSON.stringify(shared).includes('7ffda79f-0000-4000-8000-0000000000c1'), false)
+
+  const indexBefore = await stat(indexFile(repo, 'onedrive'))
+  const second = await runBackup(cfgA, backupOptions(A))
+  assert.equal(second.ok, true)
+  assert.equal(second.counts.added, 0)
+  assert.equal(second.counts.modified, 0)
+  assert.equal(second.counts.unchanged, 2)
+  assert.equal(second.counts.subagentContexts, 1)
+  assert.equal(second.counts.untitledExcluded, 2)
+  assert.equal(second.counts.removedUntitled, 0)
+  assert.equal(second.preferences.changed, false)
+  assert.equal((await stat(indexFile(repo, 'onedrive'))).mtimeMs, indexBefore.mtimeMs)
+
+  // Restore on a fresh machine: the fallback workspace receives both logs.
+  const cfgB = oneDriveConfig(repo, { fallbackWorkspacePath: B.workspace })
+  await rm(A.workspace, { recursive: true, force: true })
+  await writeRegistry(B, [])
+  const restored = await runRestore(cfgB, restoreOptions(B, { importSession: (buffer, target) => importPreservingSubagent(B, buffer, target) }))
+  assert.equal(restored.ok, true, JSON.stringify(restored.failed))
+  assert.equal(restored.counts.imported, 2)
+  assert.equal(restored.counts.subagentRestored, 1)
+  assert.equal(restored.counts.untitledExcluded, 0)
+  assert.equal(restored.counts.failed, 0)
+  assert.equal(await findSessionDir(B, 'session-blank'), null)
+  assert.equal(await findSessionDir(B, 'session-empty-title'), null)
+  const restoredChildDir = await findSessionDir(B, '7ffda79f-0000-4000-8000-0000000000c1')
+  assert.ok(restoredChildDir)
+  assert.ok((await findSessionDir(B, 'session-parent')))
+  const restoredChildText = decodeLog(await readFile(join(restoredChildDir, 'session.jsonl.zstd')), true)
+  const restoredLines = restoredChildText.split('\n').filter(Boolean)
+  const restoredHeader = JSON.parse(restoredLines[0])
+  assert.equal(restoredHeader.id, '7ffda79f-0000-4000-8000-0000000000c1')
+  assert.equal(restoredHeader.cwd, B.workspace)
+  assert.equal(restoredHeader.origin, 'subagent')
+  assert.equal(restoredHeader.parentSession, 'session-parent')
+  assert.equal(restoredHeader.delegationDepth, 1)
+  assert.equal(restoredHeader.isSeeded, false)
+  assert.equal(restoredHeader.agentPreset, 'standard')
+  assert.equal(restoredLines.some(line => line.includes('"subagent/descriptor"')), true)
+  assert.equal(restoredLines.some(line => line.includes('"session/title"')), false)
+  assert.match(await localLogText(B, 'session-parent'), /parent working/)
+  const registryB = await readRegistry(B)
+  const entityB = Object.values(registryB.tables.workspaces).find(item => item.path === B.workspace)
+  assert.ok(entityB)
+  assert.deepEqual(entityB.sessionIds, ['session-parent'])
+  assert.deepEqual(registryB.global.archivedSessionIds || [], [])
+
+  // Stable again on B: the child and its parent are already up to date.
+  const restoredAgain = await runRestore(cfgB, restoreOptions(B, { importSession: (buffer, target) => importPreservingSubagent(B, buffer, target) }))
+  assert.equal(restoredAgain.ok, true, JSON.stringify(restoredAgain.failed))
+  assert.equal(restoredAgain.counts.imported, 0)
+  assert.equal(restoredAgain.counts.updated, 0)
+  assert.equal(restoredAgain.counts.skipped, 2)
+  assert.equal(restoredAgain.counts.subagentRestored, 0)
+  assert.equal(restoredAgain.counts.conflicts, 0)
+})
+
+test('OneDrive: legacy indexes that marked subagent contexts untitled still restore them, while untitled roots stay excluded', async (t) => {
+  const { repo, A, B } = await setupCloud(t)
+  const cfgA = oneDriveConfig(repo)
+  await writeSession(A, 'session-parent', 'parent working')
+  await writeSubagentSession(A, '7ffda79f-0000-4000-8000-0000000000c1', 'session-parent', '旧索引里的子智能体')
+  await writeTitledSession(A, 'session-blank', ['provisional placeholder'], [])
+  await writeRegistry(A, ['session-parent', 'session-blank'])
+  const first = await runBackup(cfgA, backupOptions(A))
+  assert.equal(first.ok, true, JSON.stringify(first.errors))
+  assert.equal(first.counts.added, 2)
+
+  // Rewrite the repository as an older plugin would have left it: the child
+  // has no `subagent` marker and is explicitly marked `titled:false`, and an
+  // earlier backup also contains the untitled root placeholder.
+  const index = JSON.parse(await readFile(indexFile(repo, 'onedrive'), 'utf8'))
+  const parentEntry = index.sessions['session-parent']
+  const childEntry = index.sessions['7ffda79f-0000-4000-8000-0000000000c1']
+  delete childEntry.subagent
+  delete childEntry.origin
+  delete childEntry.parentSessionId
+  delete childEntry.delegationDepth
+  childEntry.titled = false
+  childEntry.title = null
+  const scan = await scanLocalSessions({ sessionsRoot: A.sessions, dshHome: A.home, env: A.env })
+  const blank = scan.sessions.find(session => session.id === 'session-blank')
+  assert.ok(blank)
+  const blankPackage = await buildSessionPackage(blank, { dshHome: A.home, env: A.env })
+  const archiveDir = join(repo, 'workspaces', parentEntry.workspaceKey, 'sessions')
+  await mkdir(archiveDir, { recursive: true })
+  await writeFile(join(archiveDir, 'session-blank.zip'), blankPackage.data)
+  const legacySessions = {
+    'session-parent': parentEntry,
+    '7ffda79f-0000-4000-8000-0000000000c1': childEntry,
+    'session-blank': {
+      ...parentEntry,
+      title: null,
+      titled: false,
+      hash: blank.hash,
+      archived: false,
+      archivePath: 'workspaces/' + parentEntry.workspaceKey + '/sessions/session-blank.zip',
+      sizeBytes: blankPackage.data.length,
+      attachments: false,
+    },
+  }
+  await writeFile(indexFile(repo, 'onedrive'), JSON.stringify({ schema: 1, updatedAt: index.updatedAt, sessions: legacySessions }, null, 2) + '\n')
+  const workspaceFile = join(repo, 'workspaces', parentEntry.workspaceKey, 'workspace.json')
+  const workspaceManifest = JSON.parse(await readFile(workspaceFile, 'utf8'))
+  await writeFile(workspaceFile, JSON.stringify({
+    schema: 1,
+    workspaceKey: workspaceManifest.workspaceKey,
+    title: workspaceManifest.title,
+    path: workspaceManifest.path,
+    sessions: ['session-blank', '7ffda79f-0000-4000-8000-0000000000c1', 'session-parent'],
+  }, null, 2) + '\n')
+  await rm(join(repo, 'dsh-sync', 'preferences.json'), { force: true })
+
+  const cfgB = oneDriveConfig(repo, { fallbackWorkspacePath: B.workspace })
+  await rm(A.workspace, { recursive: true, force: true })
+  await writeRegistry(B, [])
+  const restored = await runRestore(cfgB, restoreOptions(B, { importSession: (buffer, target) => importPreservingSubagent(B, buffer, target) }))
+  assert.equal(restored.ok, true, JSON.stringify(restored.failed))
+  assert.equal(restored.counts.imported, 2)
+  assert.equal(restored.counts.subagentRestored, 1)
+  assert.equal(restored.counts.untitledExcluded, 1)
+  assert.equal(restored.counts.failed, 0)
+  assert.equal(await findSessionDir(B, 'session-blank'), null)
+  const childDir = await findSessionDir(B, '7ffda79f-0000-4000-8000-0000000000c1')
+  assert.ok(childDir, 'the old untitled entry that is really a subagent was restored')
+  const childHeader = JSON.parse(decodeLog(await readFile(join(childDir, 'session.jsonl.zstd')), true).split('\n')[0])
+  assert.equal(childHeader.origin, 'subagent')
+  assert.equal(childHeader.parentSession, 'session-parent')
+  assert.equal(childHeader.delegationDepth, 1)
+  assert.ok(await findSessionDir(B, 'session-parent'))
+  const registryB = await readRegistry(B)
+  const entityB = Object.values(registryB.tables.workspaces).find(item => item.path === B.workspace)
+  assert.ok(entityB)
+  assert.deepEqual(entityB.sessionIds, ['session-parent'])
 })

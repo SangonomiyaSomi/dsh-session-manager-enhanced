@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import test from 'node:test'
 import { randomUUID } from 'node:crypto'
 import {
+  __hostTestInternals,
   apply,
   decodeLog,
   encodeLog,
@@ -200,7 +201,39 @@ function makeHost(root, workspacePaths) {
     }
     return { status: response.status, bytes: Buffer.from(await response.arrayBuffer()), response }
   }
-  return { root, registry, routes, services, running, cacheRecords, call, listLogs: () => listLogs(root) }
+  return { root, registry, routes, services, running, cacheRecords, ctx, call, listLogs: () => listLogs(root) }
+}
+
+// Add the workspace v3/environment surface a DSH 0.4 registry exposes on top of
+// the legacy stand-in: durable membership through accounts(id), a default
+// environment per workspace and directory resources.
+function makeModernHost(root, workspacePaths) {
+  const host = makeHost(root, workspacePaths)
+  const resources = new Map()
+  for (const entity of host.registry.entities.values()) {
+    const environmentId = 'env-' + entity.id
+    entity.defaultEnvironmentId = environmentId
+    entity.accounts = function (id) { return this.sessionIds.includes(id) }
+    resources.set(environmentId, [{ kind: 'dir', path: entity.path }])
+  }
+  host.registry.environments = {
+    get(id) { return resources.has(id) ? { id, resources: resources.get(id) } : undefined },
+    mainDirectory(id) { const list = resources.get(id); return list && list[0] ? list[0].path : undefined },
+    async setResources(id, value) { resources.set(id, value) },
+  }
+  return host
+}
+
+function eventLines(events) {
+  return events.map(event => JSON.stringify(event)).join('\n') + '\n'
+}
+
+function subagentEvents(label, text, extra = []) {
+  return eventLines([
+    { type: 'subagent/descriptor', seq: 0, time: 1797000000100, data: { version: 3, mode: 'continuable', provider: 'stub-subagent', label } },
+    { type: 'user/message', seq: 1, time: 1797000000101, data: { text } },
+    ...extra,
+  ])
 }
 
 test('host routes move, archive, export, import and delete real logs', async (t) => {
@@ -793,4 +826,290 @@ test('host bridges renderer view preferences to OneDrive and applies the remote 
   const logText = await readFile(join(root, 'session-manager-enhanced', 'sync.log'), 'utf8')
   assert.match(logText, /restore pinned/)
   assert.match(logText, /simulated pin refusal/)
+})
+
+test('host list identifies subagent contexts (label, parent chain, workspace) and keeps them out of merge and bulk management', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'dsme-subagent-host-'))
+  const workspaceA = join(root, 'workspace-a')
+  await mkdir(workspaceA, { recursive: true })
+  const canonicalA = await realpath(workspaceA)
+  const host = makeModernHost(root, [canonicalA])
+  t.after(async () => { await rm(root, { recursive: true, force: true }) })
+
+  const parentId = 'session-00000000-0000-4000-8000-0000000000a1'
+  const childId = '7ffda79f-0000-4000-8000-0000000000c1'
+  const grandId = 'd9700a1d-0000-4000-8000-0000000000d1'
+  const orphanId = 'e1a0a1d0-0000-4000-8000-0000000000e1'
+  // A regular titled root conversation and three untitled subagent contexts:
+  // one direct child, one grandchild and one whose parent is missing.
+  await writeSession(root, {
+    type: 'session', version: 4, id: parentId, cwd: canonicalA, createdAt: 100,
+    isSeeded: false, delegationDepth: 0, agentPreset: 'standard',
+  }, eventLines([
+    { type: 'session/title', seq: 0, time: 1797000000110, data: { title: '父会话标题', messageSeqs: [], source: { kind: 'user' } } },
+    { type: 'user/message', seq: 1, time: 1797000000111, data: { text: '父会话正文' } },
+  ]))
+  await writeSession(root, {
+    type: 'session', version: 4, id: childId, cwd: canonicalA, createdAt: 110,
+    isSeeded: false, delegationDepth: 1, origin: 'subagent', parentSession: parentId, agentPreset: 'standard',
+  }, subagentEvents('核对格式', '子智能体正文'))
+  await writeSession(root, {
+    type: 'session', version: 4, id: grandId, cwd: canonicalA, createdAt: 120,
+    isSeeded: false, delegationDepth: 2, origin: 'subagent', parentSession: childId, agentPreset: 'standard',
+  }, subagentEvents('二级核对', '孙级正文'))
+  await writeSession(root, {
+    type: 'session', version: 4, id: orphanId, cwd: canonicalA, createdAt: 130,
+    isSeeded: false, delegationDepth: 1, origin: 'subagent', parentSession: 'session-ffffffff-ffff-4fff-8fff-ffffffffffff', agentPreset: 'standard',
+  }, subagentEvents('孤儿上下文', '父会话已不在'))
+
+  const entityA = host.registry.get(canonicalA)
+  entityA.sessionIds.push(parentId)
+
+  const listed = await host.call('list', {})
+  assert.equal(listed.status, 200)
+  assert.equal(listed.json.sessions.length, 4)
+  const rows = new Map(listed.json.sessions.map(row => [row.id, row]))
+  const parentRow = rows.get(parentId)
+  assert.equal(parentRow.subagent, false)
+  assert.equal(parentRow.title, '父会话标题')
+  assert.equal(parentRow.parentSessionId, null)
+  assert.equal(parentRow.workspaceId, entityA.id)
+  assert.equal(parentRow.workspaceTitle, entityA.title)
+
+  const childRow = rows.get(childId)
+  assert.equal(childRow.subagent, true)
+  assert.equal(childRow.origin, 'subagent')
+  assert.equal(childRow.title, null)
+  assert.equal(childRow.subagentLabel, '核对格式')
+  assert.equal(childRow.subagentMode, 'continuable')
+  assert.equal(childRow.subagentProvider, 'stub-subagent')
+  assert.equal(childRow.delegationDepth, 1)
+  assert.equal(childRow.parentSessionId, parentId)
+  assert.equal(childRow.parentExists, true)
+  assert.equal(childRow.parentTitle, '父会话标题')
+  assert.equal(childRow.rootSessionId, parentId)
+  assert.equal(childRow.rootTitle, '父会话标题')
+  // The child is not in any workspace account; its owning workspace comes
+  // from the parent chain.
+  assert.equal(childRow.workspaceId, entityA.id)
+  assert.equal(childRow.workspaceTitle, entityA.title)
+
+  const grand = rows.get(grandId)
+  assert.equal(grand.subagent, true)
+  assert.equal(grand.parentSessionId, childId)
+  assert.equal(grand.parentExists, true)
+  assert.equal(grand.parentTitle, '核对格式')
+  assert.equal(grand.rootSessionId, parentId)
+  assert.equal(grand.rootTitle, '父会话标题')
+  assert.equal(grand.workspaceId, entityA.id)
+  assert.equal(grand.subagentLabel, '二级核对')
+
+  const orphan = rows.get(orphanId)
+  assert.equal(orphan.subagent, true)
+  assert.equal(orphan.parentExists, false)
+  assert.equal(orphan.parentTitle, null)
+  assert.equal(orphan.rootSessionId, orphanId)
+  assert.equal(orphan.rootTitle, null)
+  assert.equal(orphan.subagentLabel, '孤儿上下文')
+  // Missing parent: the cwd fallback still attributes the context to a workspace.
+  assert.equal(orphan.workspaceId, entityA.id)
+
+  // Merge offers only the regular root conversation.
+  const options = await host.call('merge/options', {})
+  assert.equal(options.status, 200)
+  assert.deepEqual(options.json.sessions.map(session => session.id), [parentId])
+  assert.equal(options.json.presets.some(preset => preset.id === 'standard'), true)
+
+  // A subagent context cannot participate in a merge even through a direct API call.
+  const merged = await host.call('merge', {
+    sourceIds: [childId], targetId: parentId, preset: 'standard', targetPath: canonicalA, keepOriginals: true,
+  })
+  assert.equal(merged.status, 400)
+  assert.equal(merged.json.error.code, 'merge-invalid-request')
+  assert.match(merged.json.error.message, /subagent context cannot be merged/i)
+  assert.equal((await host.listLogs()).length, 4)
+
+  const moved = await host.call('move', { ids: [childId], targetPath: canonicalA })
+  assert.equal(moved.status, 200)
+  assert.equal(moved.json.results[0].ok, false)
+  assert.equal(moved.json.results[0].error.code, 'subagent-context')
+  const archived = await host.call('archive', { ids: [childId], archived: true })
+  assert.equal(archived.status, 200)
+  assert.equal(archived.json.results[0].ok, false)
+  assert.equal(archived.json.results[0].error.code, 'subagent-context')
+  assert.deepEqual(host.registry.archivedSessionIds, [])
+  const deleted = await host.call('delete', { ids: [childId] })
+  assert.equal(deleted.status, 200)
+  assert.equal(deleted.json.results[0].ok, false)
+  assert.equal(deleted.json.results[0].error.code, 'subagent-context')
+  assert.ok((await host.listLogs()).some(entry => entry.header.id === childId))
+
+  // DSH 0.4.0-alpha.2 refuses archiving a session with running work. The
+  // plugin reports a clear session-active error naming the active families
+  // instead of silently stopping work or surfacing an opaque failure.
+  const originalArchive = host.registry.archiveSession
+  host.registry.archiveSession = async function () {
+    const error = new Error('cannot archive session: the session is active (subagent, schedule)')
+    error.name = 'WorkspaceActiveSessionError'
+    error.activity = [{ kind: 'subagent', items: [{ id: childId }] }, { kind: 'schedule', items: [{ id: 'reminder-1' }] }]
+    throw error
+  }
+  try {
+    const active = await host.call('archive', { ids: [parentId], archived: true })
+    assert.equal(active.status, 200)
+    assert.equal(active.json.results[0].ok, false)
+    assert.equal(active.json.results[0].error.code, 'session-active')
+    assert.match(active.json.results[0].error.message, /active work \(subagent, schedule\)/)
+  } finally {
+    host.registry.archiveSession = originalArchive
+  }
+  assert.deepEqual(host.registry.archivedSessionIds, [])
+})
+
+test('host restore keeps subagent lineage without workspace accounting; alpha.2 deletion delegates to the registry', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'dsme-subagent-restore-'))
+  const workspaceA = join(root, 'workspace-a')
+  const workspaceB = join(root, 'workspace-b')
+  await mkdir(workspaceA, { recursive: true })
+  await mkdir(workspaceB, { recursive: true })
+  const canonicalA = await realpath(workspaceA)
+  const canonicalB = await realpath(workspaceB)
+  const host = makeModernHost(root, [canonicalA, canonicalB])
+  t.after(async () => { await rm(root, { recursive: true, force: true }) })
+
+  const parentId = 'session-00000000-0000-4000-8000-0000000000b1'
+  const childId = '7ffda79f-0000-4000-8000-0000000000c2'
+  await writeSession(root, {
+    type: 'session', version: 4, id: parentId, cwd: canonicalA, createdAt: 100,
+    isSeeded: false, delegationDepth: 0, agentPreset: 'standard',
+  }, eventLines([
+    { type: 'session/title', seq: 0, time: 1797000000200, data: { title: '父会话标题', messageSeqs: [], source: { kind: 'user' } } },
+    { type: 'user/message', seq: 1, time: 1797000000201, data: { text: '父会话正文' } },
+  ]))
+  await writeSession(root, {
+    type: 'session', version: 4, id: childId, cwd: canonicalA, createdAt: 110,
+    isSeeded: false, delegationDepth: 1, origin: 'subagent', parentSession: parentId, agentPreset: 'standard',
+  }, subagentEvents('待保留上下文', '子智能体正文'))
+  const entityA = host.registry.get(canonicalA)
+  const entityB = host.registry.get(canonicalB)
+  entityA.sessionIds.push(parentId)
+
+  const exported = await host.call('export', { ids: [childId], format: 'zip' })
+  assert.equal(exported.status, 200)
+  assert.ok(exported.bytes.length > 0)
+
+  // The original id is still present locally: a restore must not silently
+  // reassign it because the parent's catalog refers to the original id.
+  await assert.rejects(
+    () => __hostTestInternals.importArchive(host.ctx, exported.bytes, canonicalB, { preserveSubagent: true }),
+    error => error.code === 'import-id-conflict',
+  )
+
+  // Manual single-session import keeps its documented behaviour: the exported
+  // context is rootified (markers removed, id reallocated, attached as a root).
+  const manual = await host.call('import', exported.bytes, '?targetPath=' + encodeURIComponent(canonicalB))
+  assert.equal(manual.status, 200)
+  assert.equal(manual.json.ok, true)
+  assert.equal(manual.json.sessions.length, 1)
+  const manualId = manual.json.sessions[0].sessionId
+  assert.notEqual(manualId, childId)
+  // A bare subagent UUID becomes a root-session id only on the manual import path.
+  assert.equal(manualId, 'session-' + childId)
+  assert.equal(manual.json.sessions[0].subagent, false)
+  assert.equal(manual.json.sessions[0].parentSessionId, null)
+  assert.equal(manual.json.sessions[0].delegationDepth, 0)
+  const manualLog = (await host.listLogs()).find(entry => entry.header.id === manualId)
+  assert.ok(manualLog)
+  assert.equal('origin' in manualLog.header, false)
+  assert.equal('parentSession' in manualLog.header, false)
+  assert.equal(manualLog.header.delegationDepth, 0)
+  assert.ok(entityB.sessionIds.includes(manualId))
+
+  // Remove the source context and the manual copy, then restore the backup
+  // context by its original id into workspace B.
+  await rm(join(root, 'sessions', projectKey(canonicalA), encodeSegment(childId)), { recursive: true, force: true })
+  await rm(join(root, 'sessions', projectKey(canonicalB), encodeSegment(manualId)), { recursive: true, force: true })
+  entityB.sessionIds = entityB.sessionIds.filter(id => id !== manualId)
+
+  const imported = await __hostTestInternals.importArchive(host.ctx, exported.bytes, canonicalB, { preserveSubagent: true })
+  assert.equal(imported.ok, true)
+  assert.deepEqual(imported.warnings, [])
+  assert.equal(imported.sessions.length, 1)
+  const restored = imported.sessions[0]
+  assert.equal(restored.sessionId, childId)
+  assert.equal(restored.cwd, canonicalB)
+  assert.equal(restored.subagent, true)
+  assert.equal(restored.parentSessionId, parentId)
+  assert.equal(restored.delegationDepth, 1)
+  assert.equal(restored.archived, false)
+  // A subagent context is never attached to the target workspace account.
+  assert.equal(entityB.sessionIds.includes(childId), false)
+
+  const childLog = (await host.listLogs()).find(entry => entry.header.id === childId)
+  assert.ok(childLog)
+  assert.ok(childLog.logPath.startsWith(join(root, 'sessions', projectKey(canonicalB), encodeSegment(childId))))
+  assert.equal(childLog.header.cwd, canonicalB)
+  assert.equal(childLog.header.origin, 'subagent')
+  assert.equal(childLog.header.parentSession, parentId)
+  assert.equal(childLog.header.delegationDepth, 1)
+  assert.equal(childLog.header.isSeeded, false)
+  assert.equal(childLog.header.agentPreset, 'standard')
+  const childText = decodeLog(await readFile(childLog.logPath), true)
+  assert.match(childText, /subagent\/descriptor/)
+  assert.match(childText, /待保留上下文/)
+
+  const listed = await host.call('list', {})
+  const childRow = listed.json.sessions.find(row => row.id === childId)
+  assert.ok(childRow)
+  assert.equal(childRow.subagent, true)
+  assert.equal(childRow.subagentLabel, '待保留上下文')
+  assert.equal(childRow.parentTitle, '父会话标题')
+  // Its parent is accounted in workspace A, so that workspace owns the context
+  // even though the restored log now lives under B's directory bucket.
+  assert.equal(childRow.workspaceId, entityA.id)
+  assert.equal(childRow.workspaceTitle, entityA.title)
+  assert.equal(childRow.cwd, canonicalB)
+
+  // Restore replacement of a subagent context uses the single-artifact path:
+  // no cascade and no workspace accounting change.
+  const reserved = []
+  host.services.sessionPersistence.reserveDeletion = async function (id) {
+    return {
+      async delete() {
+        reserved.push(id)
+        await rm(join(root, 'sessions', projectKey(canonicalB), encodeSegment(id)), { recursive: true, force: true })
+      },
+      async release() {},
+    }
+  }
+  try {
+    await __hostTestInternals.deleteLocalForRestore(host.ctx, childId)
+    assert.deepEqual(reserved, [childId])
+    assert.equal(entityB.sessionIds.includes(childId), false)
+    assert.equal(entityA.sessionIds.includes(parentId), true)
+    assert.equal((await host.listLogs()).some(entry => entry.header.id === childId), false)
+  } finally {
+    delete host.services.sessionPersistence.reserveDeletion
+  }
+  // Restore the context for the deletion test below.
+  const again = await __hostTestInternals.importArchive(host.ctx, exported.bytes, canonicalB, { preserveSubagent: true })
+  assert.equal(again.ok, true)
+
+  // DSH 0.4.0-alpha.2+ exposes registry.deleteSession. User-facing deletion
+  // delegates to it so descendants, pins, archive membership and host
+  // notifications are handled by DSH itself.
+  const calls = []
+  host.registry.deleteSession = async function (id) {
+    calls.push(id)
+    for (const entity of this.entities.values()) entity.sessionIds = entity.sessionIds.filter(value => value !== id)
+    return [id, 'session-child-descendant']
+  }
+  const deleted = await host.call('delete', { ids: [parentId] })
+  assert.equal(deleted.status, 200)
+  assert.equal(deleted.json.results[0].ok, true)
+  assert.equal(deleted.json.results[0].value.deleted, true)
+  assert.equal(deleted.json.results[0].value.sessionId, parentId)
+  assert.deepEqual(deleted.json.results[0].value.deletedIds, [parentId, 'session-child-descendant'])
+  assert.deepEqual(calls, [parentId])
+  assert.equal(entityA.sessionIds.includes(parentId), false)
 })

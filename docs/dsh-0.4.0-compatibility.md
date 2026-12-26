@@ -1,7 +1,7 @@
 # DSH 0.4.0 兼容性评估与适配准备
 
 > 评估基线：`deepseek-harness` 本地仓库 `master` = tag `dsh-v0.4.0-alpha.1`（`e018ed8b99eca2bef24dcd5299146e4e9ab002c4`，2026-12-23）；本插件 v0.3.3（`2dcc339f07c12106ad9ae7f7e4f627bcddd46ae4`）。
-> 状态（更新）：**v0.4.1 正式版已完成实现与隔离验证：导出/备份统一写新版归档格式（`formatVersion: 2` + 现代工作区模型），导入/还原/合并按目标 DSH 版本（0.3.x / 0.4.x）转换；在隔离的真实 DSH 0.3.0-rc.5 与 0.4.0-alpha.1 上通过导出/导入、合并与备份/还原实测，详见第十一节。** 第一至八节保留为评估阶段的基线记录（其中「尚未支持」描述的是评估当时的状态）；第九、十节是预发布阶段的历史记录，其“不支持降级”“仅预发布”“合并与环境事件未实测”等阶段性结论已被第十一节取代。
+> 状态（更新）：**v0.4.1 正式版已完成实现与隔离验证：导出/备份统一写新版归档格式（`formatVersion: 2` + 现代工作区模型），导入/还原/合并按目标 DSH 版本（0.3.x / 0.4.x）转换；在隔离的真实 DSH 0.3.0-rc.5 与 0.4.0-alpha.1 上通过导出/导入、合并与备份/还原实测，详见第十一节。v0.4.2 修复了无标题子智能体上下文被同步备份/还原排除的问题，在会话页默认收起子智能体上下文并提供显示开关与归属说明，同时适配 DSH 0.4.0-alpha.2 的删除、归档与会话搜索缓存变化，详见第十二节。** 第一至八节保留为评估阶段的基线记录（其中「尚未支持」描述的是评估当时的状态）；第九、十节是预发布阶段的历史记录，其阶段性结论已被第十一、十二节取代；第十一节为 v0.4.1 正式版记录，第十二节为 v0.4.2 增量。
 
 ## 一、结论摘要
 
@@ -198,7 +198,7 @@
   - `modern`：把每条 `environment/change` 的 `data.id` 重设为目标工作区在本机的 `defaultEnvironmentId`（源机器的环境 id 在新设备/新工作区无效），并移除旧版兼容留下的 `ignorable`；其余事件、`seq`、引用不变。日志没有该事件时不主动注入，DSH 0.4 会把旧日志当作未跟随环境的历史读取，并在该会话下一轮开始时自动补写目标默认环境的事件。
   - `legacy`：0.3.x 会拒绝不含 `ignorable: true` 的未知必需事件。插件为每条 `environment/change` 加上 `ignorable: true`，不删除事件、不重排 `seq`、不改引用（因此转换可逆）；DSH 0.3 的日志读取器会原样保留而不解释该事件，其他事件原样可读。选择“标记”而不是“删除并重编号”是依据 0.3.0-rc.5 存储契约中 `ignorable === true` 的放行规则，并已用真实旧版服务读取验证（见 11.4）。
   - 失败处理：转换发生在该会话写盘之前；解析失败会抛出 `import-version-convert-failed`。逐项结果 `restored[].converted` 给出 `target`、`removedEnvironmentEvents`、`retargetedEnvironmentEvents`、`markedIgnorableEnvironmentEvents`、`reactivatedEnvironmentEvents`。
-- **头部与落盘**：`importArchive` 会把 `cwd` 改成本机目标目录、规范 `id`/`delegationDepth` 并移除 `origin`/`parentSession`；`modern` 目标额外把头部限制为 DSH 0.4 接受的键，最终保留的字段为 `type,version,id,createdAt,isSeeded,delegationDepth,cwd,agentPreset`（`origin`/`parentSession` 在导入时删除，其他旧版专属键被丢弃），避免旧版专属键被 0.4 严格校验拒绝。写回统一经插件 `encodeLog`：zstd 时第一帧只含 header 行、正文为后续帧，这是 DSH 0.4 `list()` 能识别会话的前提。
+- **头部与落盘**：`importArchive` 会把 `cwd` 改成本机目标目录、规范 `id`/`delegationDepth` 并移除 `origin`/`parentSession`（v0.4.2 起，同步还原的子智能体走保留路径，例外地保留原始 ID 与这些归属字段，见 12.2）；`modern` 目标额外把头部限制为 DSH 0.4 接受的键，最终保留的字段为 `type,version,id,createdAt,isSeeded,delegationDepth,cwd,agentPreset`（`origin`/`parentSession` 在导入时删除，其他旧版专属键被丢弃），避免旧版专属键被 0.4 严格校验拒绝。写回统一经插件 `encodeLog`：zstd 时第一帧只含 header 行、正文为后续帧，这是 DSH 0.4 `list()` 能识别会话的前提。
 - **工作区（同步还原）**：`prepareRestoreWorkspaces` 对两代都生效。DSH 0.4 上，缺失的工作区按归档默认环境的主目录创建 v3 记录并恢复标题；若归档默认环境还有其他目录且本机存在，调用 `registry.environments.setResources(defaultEnvironmentId, resources)` 按序恢复；缺失目录记入 `warnings` 与 `downgraded`；新建工作区按归档顺序用 `registry.insertBefore` 排入。DSH 0.3.x 上用 `registry.create(canonical, title)` 创建 v2 记录并恢复标题，但只保留主目录：额外目录记入 `downgraded`（`legacy-single-directory`）与 `warnings`；旧版不恢复全局工作区顺序并给出警告。`finalizeRestoreWorkspaces` 只对本次新建的工作区按备份的可见手动顺序重排内部账目；缺少 `insertSessionBefore` 时记警告而不是静默跳过。已存在的工作区不重建、不改标题/资源/位置。
 - **合并（`mergeLogs`/`mergeSessions`）**：`environment/change` 加入 `MERGE_DROP_TYPES`，所有参与者（包括目标）原有的该事件全部剔除，同时 `sessionTimeRange` 不再把它当作有效内容（不会拉长有效时间范围）。插件不手写该事件：目标为 DSH 0.4 时，新会话写入并 `attachSession` 到所选工作区的 v3 账目，由 DSH 在之后首个回合开始时按 `defaultEnvironmentId` 写入属于它的环境事件；目标为 DSH 0.3.x 时，结果日志不含该事件，仍通过旧版的 `headers`/`sessionPaths` 与工作区成员列表登记。`attachSession` 或其他登记/排序失败不再被吞掉，而是放入响应的 `warnings`。合并日志仍为 v4 双帧格式，`isSeeded:false`、`delegationDepth:0`。
 
@@ -247,3 +247,84 @@
 - 新归档仍保留旧字段供旧读取器识别结构，但旧插件（v0.3.3 及更早）没有事件转换层：用它们导入 `modern` 归档时，含无 `ignorable` 的 `environment/change` 日志会被旧版 DSH 拒绝或出现不一致。跨版本迁移请统一使用 v0.4.1 或更新插件；旧版 DSH 0.3.x 安装本插件即可，不再发布 v0.3.4。插件不会修改 DSH 本体，也不会在后台自动降级本机现有数据。
 - 合并不会继承原环境事件，也不会手写环境事件；DSH 0.4 的结果会话在下一轮开始前日志里没有 `environment/change`（这是合法历史状态）。若 `attachSession` 在 0.4 上失败，新日志已写入磁盘但账目可能未登记，响应会把原因列入 `warnings`，需要据此排查。
 - 未支持非 JSONL（SQLite）后端；Git 与 OneDrive 两种同步 provider 共用同一套打包/转换引擎，本轮隔离验证覆盖情况见 11.4 与上方说明。OneDrive 自动同步、真实云盘上传与真实用户工作区未在本轮重新触碰；全部验证只在临时目录与隔离 home 内进行。
+
+## 十二、v0.4.2：保留子智能体上下文、显示开关与 DSH 0.4.0-alpha.2 适配
+
+> 本节记录 v0.4.1（提交 `82af803`）之后的修复与适配；第十一节仍然有效，与本节不一致的地方以本节为准。除特别说明外，端到端实测使用在提交前构建的 v0.4.2 测试包 `pack-test2`（`dsh-session-manager-enhanced-0.4.2.tgz`，SHA-256 `9AC6FE7EB5339C59B5AAB191CCDA592166C1290B8B165B818ACB7D49713017CF`）。其后仅调整会话页的默认隐藏/显式开关与前端测试、包描述和文档；后端 `host.js`/`sync.js` 与测试包相同。前端改动未在真实浏览器中点击验收。正式发布包在最终提交后的干净工作树上重新打包，哈希与测试包不同属预期。
+
+### 12.1 问题与根因：无标题不等于无效
+
+v0.2.6 至 v0.4.1 为了排除 DSH 的临时“新建会话”占位，把所有没有有效 `session/title` 的**普通会话**都当作无效项：`lib/sync.js` 的备份扫描、还原流程和偏好过滤都以标题判定，结果无标题日志不会进入同步仓库。但 DSH 的真实**子智能体上下文**天然没有自己的会话标题：它们用日志头中的 `origin: "subagent"`、`parentSession`（父会话 ID）、`delegationDepth`（至少为 1）、`agentPreset` 与正文中的 `subagent/descriptor`（含 `label` 等）表达身份；真实数据里这些子智能体 ID 是**裸 UUID**（没有 `session-` 前缀），且不一定能再找到父会话。把它们当占位丢弃会静默丢失子智能体的完整上下文。
+
+只读复制的真实用户数据隔离副本共 114 条会话：24 条有标题的普通会话（分属 4 个工作区，账目成员数分别为 5、6、7、6，归档成员 6 条），90 条为 `origin: "subagent"`、无标题、`delegationDepth: 1`、各有 `subagent/descriptor` 标签的子智能体上下文。90 条中只有 2 条的父会话在本机存在（同一父会话下的 2 个兄弟），其余 88 条父会话缺失；它们的工作区归属优先取父会话账目，父会话不在时按 `cwd` 回退（本样本中 2 条归属 DeepSeek Harness Plugin 工作区，88 条归属 Vibe Coding）。旧逻辑会把这 90 条全部排除，且备份计数只看 `untitledExcluded`，容易误以为都是空占位。
+
+### 12.2 v0.4.2 的实现
+
+- **身份判定**：`origin === "subagent"` 才是子智能体上下文；无标题普通根会话仍按原规则排除。备份扫描额外读取 `subagent/descriptor` 的标签与身份字段，索引条目写入 `subagent: true`、`titled: false`、`origin: "subagent"`、`parentSessionId`、`delegationDepth`，列表/归档 manifest 同步带上这些信息。
+- **备份保留原件**：`runBackup` 只排除无标题的**普通占位根会话**；有 `origin: "subagent"` 的子智能体无论有无标题都随同步备份保存，保留原始 zstd 日志、裸 UUID 会话 ID、header、`subagent/descriptor` 与正文事件；计数新增 `subagentContexts`（包含的子智能体上下文数），“排除无标题会话”只统计普通占位。父会话缺失时仍按 `cwd` 归属工作区，不改写 `parentSession`，也不伪造父会话。
+- **工作区清单双分组**：`writeWorkspaceManifests` 保留 `sessions` 为普通会话成员 ID，新增 `subagentSessions` 为该工作区归档中的子智能体 ID；两者互斥，并集等于本次索引中该工作区的全部会话。工作区 `sessionIds` 仍只包含普通成员，因为 DSH 本身不把子智能体记入工作区账目。
+- **同步还原保留子智能体身份**：`syncOptions.importSession` 为同步还原传入保留标记；`importArchive` 在 `preserveSubagent` 且日志头为子智能体时原样保留 source ID（不归一化为 `session-` 前缀，避免验证过的真实裸 UUID 对不上号），保留 `origin`/`parentSession`/`delegationDepth`/`agentPreset`/`isSeeded`，仅把 `cwd` 改为目标工作区的真实目录；不写入工作区账目、不归档、不写标题；转换仍按目标 DSH 版本进行（`environment/change` 规则同第十一节，alpha.2 下这些真实日志没有该事件，转换保持原文）。ID 与本地已有日志冲突时抛 `import-id-conflict`，不改 ID（否则父日志的 `subagent/catalog` 引用会断裂）；缺少可用 ID 或 `parentSession` 的条目才降级为独立会话并写入 `warnings`。逐条结果新增 `subagent`、`parentSessionId`、`delegationDepth`，还原计数新增 `subagentRestored`。
+- **替换旧副本的清理**：还原更新本地已有日志时改走 `deleteLocalForRestore`：普通会话沿用原有释放账目/归档/删除逻辑；子智能体只清除本机索引与工件，从不修改工作区账目或归档集合。若更换的是同 ID 子智能体，之后仍按保留身份写回。
+- **旧备份兼容**：`runRestore` 遇到索引 `titled !== true` 时读取归档判断：有效子智能体按子智能体保留还原并计入 `subagentRestored`；普通无标题仍跳过并计入 `untitledExcluded`。旧索引没有 `subagent` 字段时也走这一判断。偏好快照仍排除无标题会话（包括子智能体），因为它们本来就不进入工作区普通会话的手动排序/置顶，不影响同步备份。
+- **会话页默认隐藏与归属**：`lib/client.js` 用 `showSubagentSessions: false` 取代原来的类型下拉；工具栏新增显式复选框“显示子智能体会话 (N)”（英文 `Show subagent sessions (N)`）。默认只显示普通会话；勾选后显示子智能体，行内带“子智能体”徽章，标题显示为“子智能体 · 标签”或回退“子智能体上下文 · ID 后 8 位”；第二行给出“归属父会话：标题/短 ID”“归属父会话缺失 · 短 ID”“归属：未记录父会话”，多级时追加“→ 根会话：…”；归属工作区优先按父会话账目，父缺失按 `cwd`。搜索匹配标签、父/根归属、ID、路径等；关闭开关时匹配搜索的子智能体同样隐藏，计数与空态会说明有多少条被隐藏。取消勾选时从选中项移除子智能体，避免隐藏的上下文留在待导出选择中。
+- **子智能体的操作边界**：`list` 返回上述归属字段；`mergeOptions` 跳过子智能体、`mergeSessions` 对子智能体请求返回 `merge-invalid-request`；`moveOne`、`archiveOne`、`deleteOne` 对子智能体返回 `subagent-context`（父会话存活时不得单独删除子智能体）；子智能体可以单独导出（右键菜单只提供“导出此子智能体上下文（随父会话备份还原）”，批量操作栏只把普通空闲会话计入合并/移动/归档/删除，导出可选子智能体）。
+- **手动导入是另一条路径**：管理页的“导入会话”不保留子智能体为子智能体，而是沿用普通导入：归一化 ID（裸 UUID 加 `session-` 前缀，冲突时生成新 ID）、移除 `origin`/`parentSession`、`delegationDepth` 归零、登记到用户选定的目标工作区，使其成为可独立管理的普通根会话。这样用户能把某个导出包单独迁移到其他工作区；需要保留子智能体身份与归属时使用同步备份/还原。
+- **DSH 0.4.0-alpha.2 删除与归档适配**：`deleteOne` 在检测到 `registry.deleteSession` 时优先调用它，返回 `deletedIds`（包含被级联删除的子智能体/侧聊后代），并清理本地标题/标签/预设缓存；`subagent/side` 父链删除及归档/置顶成员清理由 DSH 注册表完成。没有该接口的 DSH 0.3.x 与 0.4.0-alpha.1 回退原 `reserveDeletion`/目录删除路径（不级联）。`archiveOne` 仍先拒绝运行中的会话，不传 `stopActivity`；alpha.2 抛出活动错误（`WorkspaceActiveSessionError`，带 `activity`）时插件映射为 `session-active`，列出活动类别并提示先在 DSH 停止工作，不自动终止会话。
+
+### 12.3 自动化检查
+
+- `npm run check` 通过（`host/client/merge/sync/preferences/sync-cli/log-format/startup-repair/compat` 全部 `node --check`）。
+- `npm test`：**97 项全部通过**（原 93 项 + 新增 4 项）。新增/扩展覆盖：
+  - `test/onedrive.test.mjs`：保留裸 UUID 子智能体上下文的备份→还原→重复备份幂等（身份、标签、父链、工作区清单 `subagentSessions`、偏好快照不混入）；旧索引标记 `titled:false` 时读取归档判定子智能体仍还原，而普通无标题占位继续排除。
+  - `test/host-routes.test.mjs`：子智能体列表归属/标签/多级根会话/父缺失、合并与移动/归档/删除拒绝、归档活动错误映射；同步还原保留裸 UUID 子智能体与不登记账目；手动导入归一化为普通根、替换旧副本清理；存在 `registry.deleteSession` 时优先调用并回传 `deletedIds`；导入 `deletedIds` 等无回归。
+  - `test/client.test.mjs`：冒烟测试之外，通过只读注入的测试钩子验证默认隐藏子智能体会话、开关显示后搜索标签/父标题、归档与工作区筛选、隐藏计数所用的过滤谓词等。
+
+### 12.4 隔离端到端实测
+
+所有服务均使用隔离的 `DSH_HOME`（位于临时目录）、禁用自动同步、只在本机回环端口运行；旧版为真实安装的 DSH `0.3.0-rc.5` CLI，新版为从官方 `deepseek-harness-0.4.0-alpha.2-win-x64.exe` 解包到临时目录的 `0.4.0-alpha.2` CLI。会话来自对真实用户数据目录的只读复制（未带附件、凭据或插件同步配置；之后真实数据仍会变化，以下为复制时的固定快照）。同步使用 `onedrive` provider 与 `DSH_SYNC_ONEDRIVE_ROOT` 指定的沙盒文件夹根，不发起云端或 Git 网络操作。测试仅向隔离 home、隔离 registry 与临时沙盒目录写入；为验证还原流程，隔离 registry 中登记了指向本机真实工作区路径的工作区与目录资源，但未向真实 `~/.dsh` 或 OneDrive 工作区目录写文件。
+
+#### 12.4.1 alpha.2 备份 → 全新 alpha.2 接收 home 还原
+
+- 发送端 `home-a2`（安装 0.4.2 测试包、载入 114 条真实副本、registry 已由 v2 自动迁移为 v3）执行备份：`counts.added = 114`、`subagentContexts = 90`、`untitledExcluded = 0`、`errors = []`。`dsh-sync/index.json` 顶层为 `formatVersion: 2`、`source.family: "modern"`，含 114 条：24 条普通（均有标题，归档 6）、90 条 `subagent: true` / `origin: "subagent"` / `titled: false` / `title: null` / `delegationDepth: 1`，全部有 `parentSessionId`，`archived: false`；88 条为父会话不在本机。4 个 `workspaces/<key>/workspace.json` 各有 `sessions` 与 `subagentSessions` 分组，按备份顺序计数为普通 5/6/7/6 条、子智能体 88/2/0/0 条，无重叠，并集与索引一致；每个工作区 manifest 仍为 `formatVersion: 2`、`schema: 1`、`source.family: "modern"`，带真实 `workspaceId`、`defaultEnvironmentId`、4 个环境模型与默认环境目录资源。
+- 全新 `home-a2-recv` 执行还原：`imported = 114`、`subagentRestored = 90`、`failed = 0`、`conflicts = 0`、`untitledExcluded = 0`、`errors = []`；`preparation` 为 `applied: true`、`targetFamily: "modern"`、创建 4 个工作区、`ordered = 4`、`warnings = []`；`finalization` 重排 4 个工作区账目，`warnings = []`。
+- 结果核验：隔离 registry v3 有 4 个工作区，`sessionIds` 合计 24、全部为 `session-` 开头的普通会话，无子智能体混入；`archivedSessionIds` 6 条、`pinnedSessionIds` 为空；4 个默认环境各有一个目录资源指向该工作区真实路径。扫描 114 条日志：24 条普通有标题、90 条 `origin: "subagent"`、90 条有 descriptor 标签、父存在 2 条、父缺失 88 条、无错误、无额外文件。`/list` 返回总数 114（普通 24、子智能体 90），90 条子智能体全部带标签并归属工作区，2 条父存在且有父标题与根会话归属，88 条父缺失并保留父 ID，`archived` 6 条。冷缓存首次 `/list` 约 9.6 秒，重复读取命中缓存较快（发送端第二次实测约 0.18 秒）。
+- **逐条保真对比**（`home-a2` 与 `home-a2-recv` 各自的 114 条日志一一对应）：缺失 0、多余 0、错误 0；不允许的 header 键 0、`seq` 不连续 0、给子智能体添加 `session-` 前缀 0、目录名不一致 0；header 字段差异 0、事件行差异 0、`cwd` 变化 0；114 条全部为 2 帧 zstd。普通 header 为 8 个标准键（`type,version,id,createdAt,cwd,isSeeded,delegationDepth,agentPreset`），子智能体 header 为 10 个键（另含 `origin`、`parentSession`）。
+
+#### 12.4.2 alpha.2 删除/归档适配实测（`home-a2-recv`）
+
+- **空闲会话归档**：通过插件路由归档一个普通父会话（尾号 `38be6523`，原有两个子智能体），返回成功，`archivedSessionIds` 从 6 条增至 7 条并含该父 ID；取消归档后回到 6 条且不含该父 ID；再次归档成功。
+- **级联删除**：通过插件路由删除该父会话返回 200，`value.deletedIds` 恰有 3 项：父会话（尾号 `38be6523`）与两个子智能体（裸 UUID，尾号 `7ffda79f`、`ad36b2e4`）。删除后隔离 registry 的工作区账目合计 23 条（各工作区 5/5/7/6），父会话不再出现在任何账目，也不在归档集合中；归档集合仍为 6 条，`pinnedSessionIds` 仍为空；父会话与两个子智能体的日志目录均已从磁盘移除。随后 `/list` 与磁盘扫描一致：共 111 条 = 23 条有标题普通会话 + 88 条子智能体，归档 6 条；剩下的子智能体全部是父缺失的 88 条，标签与归属保留，`formatStatus` 全为 `current`。这说明插件走了 alpha.2 的 `registry.deleteSession`，而不是旧的只删除单个日志的回退路径。
+
+#### 12.4.3 旧版 0.3.0-rc.5 → alpha.2：旧版备份写入新格式，alpha.2 还原
+
+- 旧版 `home-old` 使用真实安装的 0.3.0-rc.5 CLI 与 0.4.2 测试包载入同一份 114 条副本（registry 保持 v2）。`/list` 返回 114 条 = 24 普通（均有标题）+ 90 子智能体（全部带标签、归属工作区，父存在 2、父缺失 88，`formatStatus` 全为 `current`，`delegationDepth` 均为 1）。
+- 旧版在独立沙盒根 `onedrive-root-old` 备份：`added = 114`、`subagentContexts = 90`、`untitledExcluded = 0`、`removedUntitled = 0`、`errors = []`、`warnings = []`。产出仍是新版归档：索引顶部 `formatVersion: 2`、`format.name = "dsh-session-manager-archive"`、`format.version = 2`、`target = "dsh-0.4+"`、`source.family = "legacy"`；4 个 workspace manifest 均含新信封字段、`workspaceId`、`defaultEnvironmentId`、1 个合成的单环境 `legacy-env-*` 模型与 1 个 `dir` 资源（真实 v2 工作区没有多环境），同时保留 `schema: 1` 旧字段；`sessions` 5/6/7/6 与 `subagentSessions` 88/2/0/0 之和为 114 且无重叠。抽样 zip manifest 带子智能体字段，日志内 descriptor/label 保留、无标题事件、无 `environment/change`。
+- 全新 alpha.2 接收 home `home-a2-from-old`（仅从该旧版沙盒备份读取）还原：`imported = 114`、`subagentRestored = 90`、`failed = 0`、`conflicts = 0`、`untitledExcluded = 0`，`preparation` 的 `targetFamily = "modern"`、创建 4 个工作区、`ordered = 4`、`warnings = []`，`finalization` 重排 4 个、警告 0。还原后的 alpha.2 registry 为 v3：4 个工作区、账目 24 条（全部为普通 ID，无裸 UUID 子智能体）、归档 6、置顶空、4 个环境及目录资源。`/list` 114 条 = 24 普通 + 90 子智能体，标签 90、归属工作区 90、父存在 2、父缺失 88、与父同工作区 2。逐条与旧版源日志比较：header 差异 0（子智能体保留 10 个 header 键）、事件差异 0、`cwd` 变化 0，114 条全部 2 帧 zstd。
+
+#### 12.4.4 alpha.2 → 旧版 0.3.0-rc.5：新版备份副本在干净旧版 home 还原
+
+- 以上 alpha.2 沙盒备份（`source.family: "modern"`，真实 v3 模型与 4 个环境，默认环境单目录；真实旧数据不含 `environment/change`，备份日志与源一致）复制到独立沙盒根 `onedrive-root-to-old` 后，由全新旧版 `home-old-recv`（真实安装的 0.3.0-rc.5 CLI + 0.4.2 测试包）还原。返回 `imported = 114`、`subagentRestored = 90`、`failed = 0`、`conflicts = 0`、`untitledExcluded = 0`；`preparation` 实际走 `legacy` 分支：`applied = true`、`targetFamily = "legacy"`、创建 4 个工作区、`titled = 0`、`ordered = 0`、`skipped = 0`、`downgraded = 0`，唯一警告为 `workspace order is not restored on DSH 0.3.x`；`finalization` 的 `reordered = 4`、警告 0。
+- 旧版 registry 按 v2 落盘（4 个工作区记录，属性为 `path,title,sessionIds,createdAt,updatedAt`，无 `environments` 表），每个工作区 `path` 指向本机对应真实目录；4 个工作区标题保留，`sessionIds` 合计 24 条且全部为 `session-` 前缀的普通会话（无子智能体混入），归档 6、置顶空。由于旧版没有全局工作区排序 API，显示顺序未按备份恢复（已在结果中警告）；标题、普通会话账目成员与归档状态均正确。
+- `/list` 返回 114 条 = 24 条有标题普通会话 + 90 条子智能体；90 条全部带标签、归属工作区、`delegationDepth = 1`、`formatStatus = "current"`；父存在 2、父缺失 88，父存在的 2 条父标题与根归属正确；归档 6 条在普通会话上。旧版运行时未出现会话格式不支持错误。磁盘扫描 114 条日志，无错误、子智能体目录无额外文件。
+- 与 alpha.2 源逐条对比（`home-a2` → `home-old-recv`）：header 字段差异 0、事件行差异 0、`cwd` 变化 0，114 条全部 2 帧；子智能体保留 10 个 header 键（含 `origin`、`parentSession`、`delegationDepth`、`agentPreset`），普通会话 8 个键。真实旧日志不含 `environment/change`，因此本次跨版本还原没有触发事件的降级标记；带该事件的降级/复原规则仍由既有 `test/compat.test.mjs` 与 v0.4.1 的隔离实测覆盖。
+
+### 12.5 DSH 0.4.0-alpha.2 兼容性审读结论
+
+- **版本与范围**：上游为 `dsh-v0.4.0-alpha.1`（`e018ed8b99`）到官方 `dsh-v0.4.0-alpha.2`（`22f5e5ba5f`）的 228 个提交（178 个非合并提交）；本机运行 `DeepSeek Harness --version` 与运行时探针均为 `0.4.0-alpha.2`。官方发布说明与 14 篇升级指南显示变化集中在会话全文搜索、长会话/侧栏性能、插件推荐布局、若干缺陷修复、压缩/部分接口清理与 UI 调整。
+- **持久化格式未破坏兼容**：会话逻辑格式仍为 `SESSION_FORMAT_VERSION = 4`，header 必填项/白名单、事件信封白名单、zstd 首帧只含 header 的双帧要求、日志路径均未变；已知事件类型无增删。11 个事件根指纹的变化来自同一项同版本可选扩展：图片引用新增可选 `coordinateSpace` 字段（官方 `docs/persistence-changes/2026-12-16-browser-screenshot-css-viewport.md`，`same-version`，旧读者可忽略）；本轮未对含该字段的图片日志做跨版本实机回归。工作区存储仍为 v3（兼容 v2），`environments` 表与 `dir` 资源结构未变；`engines.dsh >=0.2.3-alpha.2 <0.5.0-0` 在 alpha.2 的安装兼容检查（`includePrerelease`）下成立，实机 CLI 安装插件包成功。
+- **新增 `registry.deleteSession(id)` 与活动保护**：alpha.2 新增由工作区注册表编排的永久删除（`deleteSession` 返回被删 ID 列表、停止并释放活动成员、清理 `archivedSessionIds`/`pinnedSessionIds`/headers/账目、派发 `workspace/session-deleted`），并收紧了 `archiveSession`/`archiveAllSessions`：仍有活动提供者（Agent、任务、子智能体后代、定时任务等）时默认拒绝，只有显式 `stopActivity` 才一并停止。插件的适配如 12.2：删除优先走新接口并级联，归档捕获活动错误转为 `session-active` 提示，不擅自停止工作。`workspace/session-stop` 载荷由 `{ sessionId }` 改为 `{ sessionIds }`，插件未监听该事件，不受影响。
+- **派生全文搜索缓存**：alpha.2 新增默认挂载的 `session-search-sqlite`，为每个 home 维护独立的 SQLite 派生搜索索引（默认在 `<DSH_HOME>/cache/session-search/` 下，可按 config 调整 cache 根），不属于会话数据，alpha.2 的索引对账在活跃时约 5 秒、否则默认 24 小时后兜底。本插件只操作 JSONL 日志、附件与 `session_projcache` 的孤立 `.json`，不会写入或清理搜索 SQLite，也不把缓存纳入备份；由于插件直接重写日志文件，不经过 alpha.2 的 flush 通知，还原/删除/合并后原生全文搜索可能在缓存对账前短暂看到旧结果。这是设计层面的兼容注意项，本轮未做 GUI 搜索实测；也不应在 DSH 运行时手工删除其活动 SQLite/WAL 文件。
+- **UI 契约静态核对**：插件使用公开的 `sidebar.panellist`、`main` keyed 槽位、`shell.overlay`、contextMenus 的 `session`/`workspace` 目标以及 `dsh.workspace.view.v5` 等键，alpha.2 中这些仍存在且形态未变；新增的后台标签页/右侧 dock 属于不同的 UI 层。alpha.2 新的侧栏搜索结果行在源码中未接上下文菜单触发器的查询选择器，因此搜索状态下的结果行是否还能弹出自定义会话右键菜单没有保证；这属于上游 UI 行为，不影响会话管理页、备份、还原或列表，本轮未做 GUI 点击实测。
+- **非范围**：`timer` 注入改名 `std:timer`、`client-commands` 独立加载、`input-trigger` 拆分、Remote `session/search` 移除改 `searchStream`、`workspaceFiles` 显式 `hostId`、Forge 子服务、PTC/AgentLoop 接口与默认 TypeScript 版本等调整，经源码核对不涉及本插件的 API 与注入点。SQLite 会话后端仍不受支持。
+
+### 12.6 已知限制与未验证项
+
+- **只有 v0.4.2 起的新备份包含子智能体上下文**：v0.4.1 及更早备份没有保存无标题子智能体，无法从旧备份补回；应在仍保留原始日志的设备升级后用 v0.4.2 重新备份。旧备份清理只针对同步仓库与本机同步状态，不删除本机日志。
+- **父缺失的上下文只保证存档保真**：本副本 90 条子智能体中有 88 条在原数据里就找不到父会话。v0.4.2 忠实保留并显示“归属父会话缺失”，但这不代表 DSH 能恢复或继续运行它们；DSH 的可恢复条件（父链及 `subagent/catalog`、可继续 descriptor、预设投影等）不在插件控制范围，本轮也没有用真实模型或 GUI 续聊任何子智能体，包括 2 条父会话仍在的。
+- **同步还原与手动导入不同**：只有同步备份→同步还原保持子智能体身份；管理页手动导入会根化为所选工作区的普通会话。偏好快照不将子智能体作为普通手动排序成员纳入，这不影响备份。
+- **旧版 DSH 的能力限制**：0.3.x 没有 `registry.deleteSession`，插件回退旧删除路径，不级联删除父会话的子智能体；旧版也没有全局工作区排序 API（还原给出警告）和多目录/环境概念（降级规则见第十一节）。alpha.1 本轮没有重新做端到端回归；其删除回退路径由单元测试覆盖。
+- **本轮只实机验证了空闲会话的归档/取消归档与删除**：归档仍有活动任务的 `session-active` 映射、删除错误码映射（删除源/释放超时等）只在单元测试用模拟对象验证；未构造真实运行中的 Agent/任务会话做拒绝或 `stopActivity` 测试。真实数据置顶列表为空，删除测试对象是已归档会话，因此已验证归档集合被清理，未在实机验证置顶成员被清理（由 alpha.2 `deleteSession` 语义与注册表结果推断）。本轮也未实机测试合并（包括合并时取消“保留原会话”的删除路径）、运行中的会话或损坏日志。
+- **合并**：本轮只通过单元测试验证子智能体被排除/拒绝及相关既有合并用例；没有在 alpha.2 上重新实机写盘合并。第十一节在旧版与 alpha.1 上对普通会话合并的实测及已知的局部时间倒退观察项仍然适用。
+- **验证环境与样本边界**：端到端验证使用只读复制的 114 条真实用户数据隔离副本（固定快照，非实时真实数据）、沙盒 OneDrive 根目录与临时解包的官方 alpha.2 运行时；未连接真实云端、未操作 Git 远端、未向真实 `~/.dsh` 或 OneDrive 目录写入。副本不含附件实体，因此未回归附件上传/还原与 alpha.2 图片逻辑坐标字段。没有 `formatVersion` 的旧 schema1 备份本轮未重新跑实机，旧备份读取逻辑保留并仍由既有单元测试覆盖；Git provider 的跨版本实测沿用 v0.4.1 记录，其转换与保留代码共用。
+- **前端新开关的验收范围**：默认隐藏、显示开关、空态与计数文案已通过 `node --check` 与 `test/client.test.mjs` 的无浏览器 VM 冒烟/纯函数断言；未在真实 DSH Web/Desktop 浏览器中点击或做截图视觉回归。隔离端到端验证使用更新前端之前的测试包 `pack-test2`，因此其结果验证的是后端存储/转换/归属数据与既有页面渲染契约，不等同于已完成新开关的 GUI 验收。
+- **仍需后续验证的 alpha.2 增量**：原生全文搜索在还原/删除/合并后的对账延迟、后台标签页/长会话滚动/输入流畅度、右侧 dock 与插件 `shell.overlay` 弹窗的层叠关系、草稿结构化字段（引用/引文/命令）在草稿救援中的保真、`coordinateSpace` 图片引用跨版本导入，以及真实 `0.3.0-rc.5` 对未知可选嵌套字段的容忍度；这些不阻断本轮已实测的备份/还原/归属/删除流程，但需要在相应场景中另行验收。
