@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { mkdtemp, mkdir, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises'
-import { basename, join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import { tmpdir } from 'node:os'
 import test from 'node:test'
 import { randomUUID } from 'node:crypto'
@@ -1096,20 +1096,454 @@ test('host restore keeps subagent lineage without workspace accounting; alpha.2 
   assert.equal(again.ok, true)
 
   // DSH 0.4.0-alpha.2+ exposes registry.deleteSession. User-facing deletion
-  // delegates to it so descendants, pins, archive membership and host
-  // notifications are handled by DSH itself.
+  // delegates to it first so descendants, pins, archive membership and host
+  // notifications are handled by DSH itself. The plugin then verifies the
+  // stored outcome instead of trusting the returned id list.
   const calls = []
   host.registry.deleteSession = async function (id) {
     calls.push(id)
-    for (const entity of this.entities.values()) entity.sessionIds = entity.sessionIds.filter(value => value !== id)
-    return [id, 'session-child-descendant']
+    const deletedIds = [id, childId]
+    for (const goneId of deletedIds) {
+      const entry = (await host.listLogs()).find(candidate => candidate.header.id === goneId)
+      if (entry) await rm(dirname(entry.logPath), { recursive: true, force: true })
+      this.headers.delete(goneId)
+      this.sessionPaths.delete(goneId)
+    }
+    for (const entity of this.entities.values()) entity.sessionIds = entity.sessionIds.filter(value => !deletedIds.includes(value))
+    return deletedIds
   }
   const deleted = await host.call('delete', { ids: [parentId] })
   assert.equal(deleted.status, 200)
   assert.equal(deleted.json.results[0].ok, true)
   assert.equal(deleted.json.results[0].value.deleted, true)
   assert.equal(deleted.json.results[0].value.sessionId, parentId)
-  assert.deepEqual(deleted.json.results[0].value.deletedIds, [parentId, 'session-child-descendant'])
+  assert.deepEqual(deleted.json.results[0].value.deletedIds, [parentId, childId])
+  assert.deepEqual(deleted.json.results[0].value.cascadedIds, [childId])
   assert.deepEqual(calls, [parentId])
   assert.equal(entityA.sessionIds.includes(parentId), false)
+  assert.equal((await host.listLogs()).some(entry => entry.header.id === parentId || entry.header.id === childId), false)
+})
+
+// ---------------------------------------------------------------------------
+// v0.4.4: deleting a parent always cleans its complete context tree, and an
+// orphaned subagent context can be deleted on its own.
+// ---------------------------------------------------------------------------
+
+function ordinaryHeader(id, cwd, createdAt, extra = {}) {
+  return {
+    type: 'session', version: 4, id, cwd, createdAt,
+    isSeeded: false, delegationDepth: 0, agentPreset: 'standard', ...extra,
+  }
+}
+
+function contextHeader(id, parentId, cwd, createdAt, { depth = 1, origin = 'subagent' } = {}) {
+  return {
+    type: 'session', version: 4, id, cwd, createdAt,
+    isSeeded: false, delegationDepth: depth, origin, parentSession: parentId, agentPreset: 'standard',
+  }
+}
+
+const plainMessage = (time, text) => ({ type: 'user/message', seq: 1, time, data: { text } })
+
+test('host delete on an older DSH cascades nested subagent and side contexts and keeps ordinary forks', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'dsme-cascade-legacy-'))
+  const workspaceA = join(root, 'workspace-a')
+  await mkdir(workspaceA, { recursive: true })
+  const canonicalA = await realpath(workspaceA)
+  const host = makeModernHost(root, [canonicalA])
+  t.after(async () => { await rm(root, { recursive: true, force: true }) })
+
+  const parent = 'session-00000000-0000-4000-8000-00000000c001'
+  const child = '11111111-1111-4111-8111-111111111111'
+  const grand = '22222222-2222-4222-8222-222222222222'
+  const side = '33333333-3333-4333-8333-333333333333'
+  const fork = 'session-44444444-4444-4444-8444-444444444444'
+  const other = 'session-55555555-5555-4555-8555-555555555555'
+  const otherChild = '66666666-6666-4666-8666-666666666666'
+
+  await writeSession(root, ordinaryHeader(parent, canonicalA, 100), eventLines([
+    { type: 'session/title', seq: 0, time: 1797000000100, data: { title: '父会话', messageSeqs: [], source: { kind: 'user' } } },
+    plainMessage(1797000000101, '父会话正文'),
+  ]))
+  await writeSession(root, contextHeader(child, parent, canonicalA, 110), subagentEvents('一级子任务', 'child body'))
+  await writeSession(root, contextHeader(grand, child, canonicalA, 120, { depth: 2 }), subagentEvents('二级子任务', 'grand body'))
+  await writeSession(root, contextHeader(side, parent, canonicalA, 130, { origin: 'side' }), subagentEvents('侧聊', 'side body'))
+  await writeSession(root, ordinaryHeader(fork, canonicalA, 140, { parentSession: parent }), eventLines([plainMessage(1797000000141, '独立分叉会话')]))
+  await writeSession(root, ordinaryHeader(other, canonicalA, 150), eventLines([plainMessage(1797000000151, '其他会话')]))
+  await writeSession(root, contextHeader(otherChild, other, canonicalA, 160), subagentEvents('其他父会话的子任务', 'other child body'))
+  const entityA = host.registry.get(canonicalA)
+  entityA.sessionIds.push(parent, fork, other)
+
+  const before = await host.call('list', {})
+  assert.equal(before.status, 200)
+  const beforeById = new Map(before.json.sessions.map(row => [row.id, row]))
+  assert.equal(beforeById.get(parent).subagent, false)
+  assert.equal(beforeById.get(child).rootSessionId, parent)
+  assert.equal(beforeById.get(grand).rootSessionId, parent)
+  assert.equal(beforeById.get(side).subagent, false, 'side conversations are not shown as subagent rows')
+  assert.equal(beforeById.get(fork).rootSessionId, undefined)
+
+  const removed = await host.call('delete', { ids: [parent] })
+  assert.equal(removed.status, 200)
+  const item = removed.json.results[0]
+  assert.equal(item.ok, true, JSON.stringify(item))
+  assert.equal(item.value.deleted, true)
+  assert.deepEqual([...item.value.deletedIds].sort(), [parent, child, grand, side].sort())
+  assert.deepEqual([...item.value.cascadedIds].sort(), [child, grand, side].sort())
+  assert.equal(item.value.residualIds, undefined)
+  assert.equal(item.value.warnings, undefined)
+
+  const remaining = (await host.listLogs()).map(entry => entry.header.id).sort()
+  assert.deepEqual(remaining, [fork, other, otherChild].sort(), 'only ordinary forks and unrelated trees remain on disk')
+  assert.deepEqual([...entityA.sessionIds].sort(), [fork, other].sort(), 'the deleted ordinary root is detached; independent sessions keep their account')
+  const forkLog = (await host.listLogs()).find(entry => entry.header.id === fork)
+  assert.equal(forkLog.header.parentSession, parent, 'an ordinary fork keeps its recorded source id and is never cascaded')
+})
+
+test('host delete verifies the registry cascade and removes every context the registry left behind', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'dsme-cascade-residual-'))
+  const workspaceA = join(root, 'workspace-a')
+  await mkdir(workspaceA, { recursive: true })
+  const canonicalA = await realpath(workspaceA)
+  const host = makeModernHost(root, [canonicalA])
+  t.after(async () => { await rm(root, { recursive: true, force: true }) })
+
+  const parent = 'session-00000000-0000-4000-8000-00000000c101'
+  const child = '11111111-1111-4111-8111-111111111101'
+  const grand = '22222222-2222-4222-8222-222222222201'
+  const side = '33333333-3333-4333-8333-333333333301'
+  const fork = 'session-44444444-4444-4444-8444-444444444401'
+  await writeSession(root, ordinaryHeader(parent, canonicalA, 100), eventLines([plainMessage(1797000000101, 'parent')]))
+  await writeSession(root, contextHeader(child, parent, canonicalA, 110), subagentEvents('一级子任务', 'child body'))
+  await writeSession(root, contextHeader(grand, child, canonicalA, 120, { depth: 2 }), subagentEvents('二级子任务', 'grand body'))
+  await writeSession(root, contextHeader(side, parent, canonicalA, 130, { origin: 'side' }), subagentEvents('侧聊', 'side body'))
+  await writeSession(root, ordinaryHeader(fork, canonicalA, 140, { parentSession: parent }), eventLines([plainMessage(1797000000141, 'fork')]))
+  const entityA = host.registry.get(canonicalA)
+  entityA.sessionIds.push(parent, fork)
+
+  const reserved = []
+  host.services.sessionPersistence.capabilities = () => ({ delete: true })
+  host.services.sessionPersistence.reserveDeletion = async function (id) {
+    const entry = (await host.listLogs()).find(candidate => candidate.header.id === id)
+    if (!entry) throw new Error(`session "${id}" is already owned or missing`)
+    reserved.push(id)
+    return {
+      async delete() { await rm(dirname(entry.logPath), { recursive: true, force: true }) },
+      async release() {},
+    }
+  }
+  const registryCalls = []
+  host.registry.deleteSession = async function (id) {
+    registryCalls.push(id)
+    // Reproduces the reported defect: the registry removes only the requested
+    // root, reports success and leaves every child context stored.
+    const entry = (await host.listLogs()).find(candidate => candidate.header.id === id)
+    if (!entry) throw new Error(`session "${id}" not found`)
+    await rm(dirname(entry.logPath), { recursive: true, force: true })
+    for (const entity of this.entities.values()) entity.sessionIds = entity.sessionIds.filter(value => value !== id)
+    this.headers.delete(id)
+    return [id]
+  }
+
+  const removed = await host.call('delete', { ids: [parent] })
+  assert.equal(removed.status, 200)
+  const item = removed.json.results[0]
+  assert.equal(item.ok, true, JSON.stringify(item))
+  assert.deepEqual([...item.value.deletedIds].sort(), [parent, child, grand, side].sort())
+  assert.deepEqual([...item.value.cascadedIds].sort(), [child, grand, side].sort())
+  assert.equal(item.value.residualIds, undefined)
+  assert.equal(item.value.warnings, undefined)
+  assert.deepEqual(registryCalls, [parent], 'the cooperative registry API is still used first')
+  assert.deepEqual([...reserved].sort(), [child, grand, side].sort(), 'leftover contexts go through the persistence deletion reservation')
+  assert.deepEqual((await host.listLogs()).map(entry => entry.header.id), [fork])
+  assert.deepEqual([...entityA.sessionIds], [fork])
+})
+
+test('host delete recovers a partial registry failure and never bypasses a still-present root', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'dsme-cascade-partial-'))
+  const workspaceA = join(root, 'workspace-a')
+  await mkdir(workspaceA, { recursive: true })
+  const canonicalA = await realpath(workspaceA)
+  const host = makeModernHost(root, [canonicalA])
+  t.after(async () => { await rm(root, { recursive: true, force: true }) })
+
+  const parent = 'session-00000000-0000-4000-8000-00000000c201'
+  const child = '11111111-1111-4111-8111-111111111201'
+  const grand = '22222222-2222-4222-8222-222222222201'
+  await writeSession(root, ordinaryHeader(parent, canonicalA, 100), eventLines([plainMessage(1797000000101, 'parent')]))
+  await writeSession(root, contextHeader(child, parent, canonicalA, 110), subagentEvents('一级子任务', 'child body'))
+  await writeSession(root, contextHeader(grand, child, canonicalA, 120, { depth: 2 }), subagentEvents('二级子任务', 'grand body'))
+  const entityA = host.registry.get(canonicalA)
+  entityA.sessionIds.push(parent)
+
+  let mode = 'fail-intact'
+  const calls = []
+  host.registry.deleteSession = async function (id) {
+    calls.push(id)
+    if (mode === 'fail-intact') {
+      const error = new Error(`deleting session '${id}' failed; session(s) ${id}, ${child}, ${grand} still exist`)
+      error.name = 'WorkspaceSessionDeleteFailedError'
+      error.remainingSessionIds = [id, child, grand]
+      throw error
+    }
+    if (mode === 'resolve-incomplete') return [id]
+    // Partial: the registry already removed the root's history before failing.
+    const entry = (await host.listLogs()).find(candidate => candidate.header.id === id)
+    if (entry) await rm(dirname(entry.logPath), { recursive: true, force: true })
+    const error = new Error(`deleting session '${id}' failed; session(s) ${child}, ${grand} still exist`)
+    error.name = 'WorkspaceSessionDeleteFailedError'
+    error.remainingSessionIds = [child, grand]
+    throw error
+  }
+
+  let response = await host.call('delete', { ids: [parent] })
+  assert.equal(response.status, 200)
+  assert.equal(response.json.results[0].ok, false)
+  assert.equal(response.json.results[0].error.code, 'delete-failed')
+  assert.match(response.json.results[0].error.message, /still exist/)
+  assert.equal((await host.listLogs()).length, 3, 'a failed delete with the root intact changes nothing in this case')
+  assert.deepEqual([...entityA.sessionIds], [parent], 'failed intact deletion keeps the workspace account')
+
+  mode = 'resolve-incomplete'
+  response = await host.call('delete', { ids: [parent] })
+  assert.equal(response.status, 200)
+  assert.equal(response.json.results[0].ok, false, 'a registry success that did not remove the root is not reported as deleted')
+  assert.equal(response.json.results[0].error.code, 'delete-failed')
+  assert.match(response.json.results[0].error.message, /still stored/)
+  assert.equal((await host.listLogs()).length, 3, 'an unresolved root is never replaced by plugin-side removal')
+  assert.deepEqual([...entityA.sessionIds], [parent])
+  assert.equal(calls.length, 2)
+
+  mode = 'partial'
+  response = await host.call('delete', { ids: [parent] })
+  assert.equal(response.status, 200)
+  const item = response.json.results[0]
+  assert.equal(item.ok, true, JSON.stringify(item))
+  assert.deepEqual([...item.value.deletedIds].sort(), [parent, child, grand].sort())
+  assert.deepEqual([...item.value.cascadedIds].sort(), [child, grand].sort())
+  assert.equal(item.value.residualIds, undefined)
+  assert.equal((await host.listLogs()).length, 0)
+  assert.deepEqual([...entityA.sessionIds], [], 'stale workspace accounting for the already-removed root is repaired best-effort')
+})
+
+test('host deletes orphaned subagent contexts with their subtree, refuses live-parent children, and survives a stale registry index', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'dsme-orphan-delete-'))
+  const workspaceA = join(root, 'workspace-a')
+  await mkdir(workspaceA, { recursive: true })
+  const canonicalA = await realpath(workspaceA)
+  const host = makeModernHost(root, [canonicalA])
+  t.after(async () => { await rm(root, { recursive: true, force: true }) })
+
+  const parent = 'session-00000000-0000-4000-8000-00000000c301'
+  const liveChild = '11111111-1111-4111-8111-111111111301'
+  const liveGrand = '22222222-2222-4222-8222-222222222301'
+  const missingParent = 'session-ffffffff-ffff-4fff-8fff-ffffffffffff'
+  const orphan = '33333333-3333-4333-8333-333333333301'
+  const orphanChild = '44444444-4444-4444-8444-444444444401'
+  const orphanTwo = '55555555-5555-4555-8555-555555555501'
+  const orphanTwoChild = '66666666-6666-4666-8666-666666666601'
+  const orphanThree = '77777777-7777-4777-8777-777777777701'
+  const orphanThreeChild = '88888888-8888-4888-8888-888888888801'
+
+  await writeSession(root, ordinaryHeader(parent, canonicalA, 100), eventLines([plainMessage(1797000000101, '仍存在的父会话')]))
+  await writeSession(root, contextHeader(liveChild, parent, canonicalA, 110), subagentEvents('活父会话的子任务', 'live child'))
+  await writeSession(root, contextHeader(liveGrand, liveChild, canonicalA, 120, { depth: 2 }), subagentEvents('活父会话的孙任务', 'live grand'))
+  await writeSession(root, contextHeader(orphan, missingParent, canonicalA, 130), subagentEvents('父会话已删的子任务', 'orphan'))
+  await writeSession(root, contextHeader(orphanChild, orphan, canonicalA, 140, { depth: 2 }), subagentEvents('孤儿子会话的孙任务', 'orphan child'))
+  await writeSession(root, contextHeader(orphanTwo, missingParent, canonicalA, 150), subagentEvents('旧版 DSH 孤儿', 'orphan two'))
+  await writeSession(root, contextHeader(orphanTwoChild, orphanTwo, canonicalA, 160, { depth: 2 }), subagentEvents('旧版 DSH 孤儿的子任务', 'orphan two child'))
+  await writeSession(root, contextHeader(orphanThree, missingParent, canonicalA, 170), subagentEvents('有活动子任务的孤儿', 'orphan three'))
+  await writeSession(root, contextHeader(orphanThreeChild, orphanThree, canonicalA, 180, { depth: 2 }), subagentEvents('正在运行的孙任务', 'orphan three child'))
+  const entityA = host.registry.get(canonicalA)
+  entityA.sessionIds.push(parent)
+
+  const calls = []
+  host.registry.deleteSession = async function (id) {
+    calls.push(id)
+    // Stale index: it still believes the creator of an orphan exists.
+    const error = new Error(`cannot delete session '${id}': a subagent session is deleted only with the session that created it`)
+    error.name = 'WorkspaceSessionDeleteOriginError'
+    throw error
+  }
+
+  const live = await host.call('delete', { ids: [liveChild] })
+  assert.equal(live.status, 200)
+  assert.equal(live.json.results[0].ok, false)
+  assert.equal(live.json.results[0].error.code, 'subagent-context')
+  assert.deepEqual(calls, [], 'a child whose parent is still stored is refused before calling the registry')
+  assert.equal((await host.listLogs()).length, 9)
+
+  const firstOrphan = await host.call('delete', { ids: [orphan] })
+  assert.equal(firstOrphan.status, 200)
+  const firstItem = firstOrphan.json.results[0]
+  assert.equal(firstItem.ok, true, JSON.stringify(firstOrphan.json))
+  assert.deepEqual([...firstItem.value.deletedIds].sort(), [orphan, orphanChild].sort())
+  assert.deepEqual([...firstItem.value.cascadedIds].sort(), [orphanChild].sort())
+  assert.deepEqual(calls, [orphan], 'the registry was tried before the stale-index fallback')
+  let remainingIds = (await host.listLogs()).map(entry => entry.header.id)
+  assert.equal(remainingIds.includes(orphan), false)
+  assert.equal(remainingIds.includes(orphanChild), false)
+  assert.equal(remainingIds.includes(parent), true)
+  assert.equal(remainingIds.includes(liveChild), true)
+  assert.equal(host.registry.headers.has(orphan), false, 'the orphan lookup index entry is cleared too')
+
+  // Without registry.deleteSession (older DSH), orphan cleanup also works.
+  delete host.registry.deleteSession
+  const secondOrphan = await host.call('delete', { ids: [orphanTwo] })
+  assert.equal(secondOrphan.status, 200)
+  const secondItem = secondOrphan.json.results[0]
+  assert.equal(secondItem.ok, true, JSON.stringify(secondOrphan.json))
+  assert.deepEqual([...secondItem.value.deletedIds].sort(), [orphanTwo, orphanTwoChild].sort())
+  remainingIds = (await host.listLogs()).map(entry => entry.header.id)
+  assert.equal(remainingIds.includes(orphanTwo), false)
+  assert.equal(remainingIds.includes(orphanTwoChild), false)
+
+  // A still-running descendant stops the direct cascade before the root is
+  // touched, so the tree is not turned into fresh orphans.
+  host.running.add(orphanThreeChild)
+  const blocked = await host.call('delete', { ids: [orphanThree] })
+  assert.equal(blocked.status, 200)
+  assert.equal(blocked.json.results[0].ok, false)
+  assert.equal(blocked.json.results[0].error.code, 'session-active')
+  assert.match(blocked.json.results[0].error.message, new RegExp(orphanThreeChild))
+  remainingIds = (await host.listLogs()).map(entry => entry.header.id)
+  assert.equal(remainingIds.includes(orphanThree), true)
+  assert.equal(remainingIds.includes(orphanThreeChild), true)
+  host.running.delete(orphanThreeChild)
+  const released = await host.call('delete', { ids: [orphanThree] })
+  assert.equal(released.status, 200)
+  assert.equal(released.json.results[0].ok, true, JSON.stringify(released.json))
+  remainingIds = (await host.listLogs()).map(entry => entry.header.id)
+  assert.deepEqual(remainingIds.sort(), [parent, liveChild, liveGrand].sort())
+})
+
+test('host batch delete handles children before parents, cascades unselected siblings, and isolates failures', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'dsme-batch-delete-'))
+  const workspaceA = join(root, 'workspace-a')
+  await mkdir(workspaceA, { recursive: true })
+  const canonicalA = await realpath(workspaceA)
+  const host = makeModernHost(root, [canonicalA])
+  t.after(async () => { await rm(root, { recursive: true, force: true }) })
+
+  const parent = 'session-00000000-0000-4000-8000-00000000c401'
+  const child = '11111111-1111-4111-8111-111111111401'
+  const sibling = '22222222-2222-4222-8222-222222222401'
+  const grand = '33333333-3333-4333-8333-333333333401'
+  const missingParent = 'session-ffffffff-ffff-4fff-8fff-fffffffffffa'
+  const orphan = '44444444-4444-4444-8444-444444444401'
+  const orphanChild = '55555555-5555-4555-8555-555555555501'
+  const aliveParent = 'session-66666666-6666-4666-8666-666666666601'
+  const aliveChild = '77777777-7777-4777-8777-777777777701'
+  const extra = 'session-88888888-8888-4888-8888-888888888801'
+  await writeSession(root, ordinaryHeader(parent, canonicalA, 100), eventLines([plainMessage(1797000000101, 'parent')]))
+  await writeSession(root, contextHeader(child, parent, canonicalA, 110), subagentEvents('子任务一', 'child'))
+  await writeSession(root, contextHeader(sibling, parent, canonicalA, 120), subagentEvents('子任务二（未选中）', 'sibling'))
+  await writeSession(root, contextHeader(grand, child, canonicalA, 130, { depth: 2 }), subagentEvents('孙任务（未选中）', 'grand'))
+  await writeSession(root, contextHeader(orphan, missingParent, canonicalA, 140), subagentEvents('孤儿父', 'orphan'))
+  await writeSession(root, contextHeader(orphanChild, orphan, canonicalA, 150, { depth: 2 }), subagentEvents('孤儿的子任务', 'orphan child'))
+  await writeSession(root, ordinaryHeader(aliveParent, canonicalA, 160), eventLines([plainMessage(1797000000161, 'alive parent')]))
+  await writeSession(root, contextHeader(aliveChild, aliveParent, canonicalA, 170), subagentEvents('活父会话子任务', 'alive child'))
+  await writeSession(root, ordinaryHeader(extra, canonicalA, 180), eventLines([plainMessage(1797000000181, 'extra')]))
+  const entityA = host.registry.get(canonicalA)
+  entityA.sessionIds.push(parent, aliveParent, extra)
+
+  // Descendants appear before their parents, as they do in the UI (newer
+  // children sort first); not every sibling or grandchild is itself selected.
+  const ids = [grand, child, sibling, parent, orphanChild, orphan, aliveChild]
+  const response = await host.call('delete', { ids })
+  assert.equal(response.status, 200)
+  const results = response.json.results
+  assert.deepEqual(results.map(item => item.id), ids, 'results stay aligned with the request order')
+  assert.equal(results[3].ok, true, JSON.stringify(results[3]))
+  assert.deepEqual([...results[3].value.deletedIds].sort(), [parent, child, sibling, grand].sort(), 'every descendant of the parent is removed, including unselected siblings and grandchildren')
+  assert.equal(results[5].ok, true, JSON.stringify(results[5]))
+  assert.deepEqual([...results[5].value.deletedIds].sort(), [orphan, orphanChild].sort())
+  for (const index of [0, 1, 2]) {
+    assert.equal(results[index].ok, true, JSON.stringify(results[index]))
+    assert.equal(results[index].value.cascadedBy, parent)
+    assert.equal(results[index].value.deletedIds.length, 1)
+  }
+  assert.equal(results[4].ok, true, JSON.stringify(results[4]))
+  assert.equal(results[4].value.cascadedBy, orphan)
+  assert.equal(results[6].ok, false, 'the live-parent child is not authorized by this batch and exists under another parent')
+  assert.equal(results[6].error.code, 'subagent-context')
+  let remainingIds = (await host.listLogs()).map(entry => entry.header.id).sort()
+  assert.deepEqual(remainingIds, [aliveParent, aliveChild, extra].sort())
+  assert.deepEqual([...entityA.sessionIds].sort(), [aliveParent, extra].sort())
+
+  // A failure for one requested item does not block the valid ordinary item.
+  const mixed = await host.call('delete', { ids: [aliveChild, extra] })
+  assert.equal(mixed.status, 200)
+  assert.equal(mixed.json.results[0].ok, false)
+  assert.equal(mixed.json.results[0].error.code, 'subagent-context')
+  assert.equal(mixed.json.results[1].ok, true, JSON.stringify(mixed.json.results[1]))
+  remainingIds = (await host.listLogs()).map(entry => entry.header.id).sort()
+  assert.deepEqual(remainingIds, [aliveParent, aliveChild].sort())
+  assert.deepEqual([...entityA.sessionIds], [aliveParent])
+})
+
+test('host reports a locked leftover context, and that orphan can be deleted manually afterwards', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'dsme-residual-orphan-'))
+  const workspaceA = join(root, 'workspace-a')
+  await mkdir(workspaceA, { recursive: true })
+  const canonicalA = await realpath(workspaceA)
+  const host = makeModernHost(root, [canonicalA])
+  t.after(async () => { await rm(root, { recursive: true, force: true }) })
+
+  const parent = 'session-00000000-0000-4000-8000-00000000c501'
+  const child = '11111111-1111-4111-8111-111111111501'
+  await writeSession(root, ordinaryHeader(parent, canonicalA, 100), eventLines([plainMessage(1797000000101, 'parent')]))
+  await writeSession(root, contextHeader(child, parent, canonicalA, 110), subagentEvents('被占用的子任务', 'child'))
+  const entityA = host.registry.get(canonicalA)
+  entityA.sessionIds.push(parent)
+
+  let childLocked = true
+  const reserved = []
+  host.services.sessionPersistence.capabilities = () => ({ delete: true })
+  host.services.sessionPersistence.reserveDeletion = async function (id) {
+    reserved.push(id)
+    if (childLocked) throw new Error(`session "${id}" is already owned`)
+    const entry = (await host.listLogs()).find(candidate => candidate.header.id === id)
+    return {
+      async delete() {
+        if (entry) await rm(dirname(entry.logPath), { recursive: true, force: true })
+      },
+      async release() {},
+    }
+  }
+  host.registry.deleteSession = async function (id) {
+    const entry = (await host.listLogs()).find(candidate => candidate.header.id === id)
+    if (!entry) throw new Error(`session "${id}" was not found`)
+    await rm(dirname(entry.logPath), { recursive: true, force: true })
+    for (const entity of this.entities.values()) entity.sessionIds = entity.sessionIds.filter(value => value !== id)
+    this.headers.delete(id)
+    return [id]
+  }
+
+  const removed = await host.call('delete', { ids: [parent] })
+  assert.equal(removed.status, 200)
+  const item = removed.json.results[0]
+  assert.equal(item.ok, true, JSON.stringify(item))
+  assert.equal(item.value.deleted, true)
+  assert.deepEqual(item.value.deletedIds, [parent], 'only the root is reported as removed')
+  assert.equal(item.value.cascadedIds, undefined)
+  assert.deepEqual(item.value.residualIds, [child], 'the locked child is reported explicitly as leftover')
+  assert.equal(item.value.warnings.length, 1)
+  assert.match(item.value.warnings[0], /already owned/)
+  assert.deepEqual(reserved, [child], 'the plugin tried the persistence deletion reservation for the leftover')
+  let remainingIds = (await host.listLogs()).map(entry => entry.header.id)
+  assert.deepEqual(remainingIds, [child], 'the root is gone and the locked child is now an orphan')
+
+  // The leftover now has no creator, so a later manual delete is authorized
+  // and removes it. It is no longer a permanent row.
+  const listed = await host.call('list', {})
+  const orphanRow = listed.json.sessions.find(row => row.id === child)
+  assert.equal(orphanRow.parentExists, false, 'the refreshed list marks the leftover as an orphan')
+  childLocked = false
+  const retried = await host.call('delete', { ids: [orphanRow.id] })
+  assert.equal(retried.status, 200)
+  assert.equal(retried.json.results[0].ok, true, JSON.stringify(retried.json))
+  assert.deepEqual(retried.json.results[0].value.deletedIds, [child])
+  remainingIds = (await host.listLogs()).map(entry => entry.header.id)
+  assert.deepEqual(remainingIds, [])
 })
