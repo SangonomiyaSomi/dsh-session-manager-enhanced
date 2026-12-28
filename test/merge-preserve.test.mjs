@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mergeLogs } from '../lib/merge.js';
+import { mergeLogs, sessionTimeRange } from '../lib/merge.js';
 
 /** Build a v4 session with one completed user turn, carrying durable panel metadata. */
 function sessionWithPanelData(id, base, role) {
@@ -124,4 +124,116 @@ test('merge: durable panel metadata from every participant survives with ids, re
   }
   assert.equal(result.report.segments.every((segment) => segment.droppedTypeCounts['subagent/catalog'] === undefined), true);
   assert.equal(result.events.some((event) => event.type === 'environment/change'), false);
+});
+
+/** Build a v4 session with one completed turn and the given Agent Teams events. */
+function sessionWithTeamBoard(id, base, teamEvents = []) {
+  let time = base;
+  const events = [];
+  const add = (type, data, extra = {}) => {
+    events.push({ seq: events.length, type, time: time++, data, ...extra });
+    return events.length - 1;
+  };
+  add('turn/start', { turn: 1 });
+  add('step/start', { turn: 1, step: 1 });
+  add('system/message', { turn: 1, step: 1, message: { role: 'system', id: 'sys-' + id, content: [{ type: 'text', text: 'SYSTEM-' + id }] } }, { surfaceOp: 'append' });
+  add('user/message', { role: 'user', id: 'u-' + id, content: [{ type: 'text', text: '问题-' + id }], source: { kind: 'user' } }, { surfaceOp: 'append' });
+  for (const teamEvent of teamEvents) {
+    add(teamEvent.type, structuredClone(teamEvent.data), teamEvent.time !== undefined ? { time: teamEvent.time } : {});
+  }
+  add('assistant/message', { turn: 1, step: 1, message: { role: 'assistant', id: 'a-' + id, content: [{ type: 'text', text: '回答-' + id }] }, stream: [] }, { surfaceOp: 'append' });
+  add('step/end', { turn: 1, step: 1 });
+  add('turn/end', { turn: 1, reason: { kind: 'completed' } });
+  return {
+    id,
+    header: { type: 'session', version: 4, id, createdAt: base, cwd: 'C:\\work', isSeeded: false, delegationDepth: 0, agentPreset: 'standard' },
+    events,
+  };
+}
+
+function teamTaskData(teamId, task) {
+  return {
+    type: 'team/task',
+    data: {
+      version: 2,
+      teamId,
+      task: {
+        id: 'task-1',
+        revision: 1,
+        subject: '共享任务',
+        description: '说明',
+        status: 'pending',
+        blockedBy: [],
+        writeScopes: [],
+        ...task,
+      },
+    },
+  };
+}
+
+test('merge: the newest self-owned Agent Teams board is re-homed to the new session id', () => {
+  const target = sessionWithTeamBoard('session-team-target', 1_000_000, [
+    { type: 'team/mode', data: { enabled: true } },
+    teamTaskData('session-another-team', { id: 'task-1', revision: 1, subject: '另一个团队的任务' }),
+  ]);
+  const source = sessionWithTeamBoard('session-team-source', 2_000_000, [
+    { type: 'team/mode', data: { enabled: true } },
+    teamTaskData('session-team-source', { id: 'task-1', revision: 1, status: 'pending' }),
+    teamTaskData('session-team-source', { id: 'task-1', revision: 2, status: 'in_progress', ownerId: 'child-worker', ownerName: 'worker' }),
+    teamTaskData('session-team-source', { id: 'task-1', revision: 3, status: 'completed', ownerId: 'child-worker', ownerName: 'worker' }),
+    teamTaskData('session-team-source', { id: 'task-2', revision: 1, status: 'pending', ownerId: 'session-team-source', ownerName: 'Lead' }),
+  ]);
+  const result = mergeLogs({ target, sources: [source], preset: 'standard', newId: 'session-team-merged', cwd: 'C:\\work', createdAt: 9_000_000, now: 9_000_000 });
+  assert.equal(result.report.teamBoardDonor, source.id, 'the newest self-owned kept board is adopted');
+  const teamTasks = result.events.filter((event) => event.type === 'team/task');
+  assert.equal(teamTasks.length, 5, 'no team task history is dropped');
+  assert.equal(teamTasks.filter((event) => event.data.teamId === 'session-another-team').length, 1, 'foreign team boards keep their identity');
+  const adopted = teamTasks.filter((event) => event.data.teamId === 'session-team-merged');
+  assert.deepEqual(adopted.map((event) => `${event.data.task.id}@${event.data.task.revision}:${event.data.task.status}`), ['task-1@1:pending', 'task-1@2:in_progress', 'task-1@3:completed', 'task-2@1:pending']);
+  assert.equal(adopted[1].data.task.ownerId, 'child-worker', 'a child owner keeps its subagent identity');
+  assert.equal(adopted[1].data.task.ownerName, 'worker');
+  assert.equal(adopted[3].data.task.ownerId, 'session-team-merged', 'an owner pointing at the old root follows the merged session');
+  assert.equal(adopted[3].data.task.ownerName, 'Lead');
+  assert.equal(JSON.stringify(teamTasks).includes(source.id), false, 'no adopted task still points at the old root session id');
+  const byTask = new Map();
+  for (const event of adopted) {
+    const task = event.data.task;
+    const prior = byTask.get(task.id);
+    assert.equal(task.revision, prior === undefined ? 1 : prior.revision + 1, 'the adopted board satisfies contiguous revisions');
+    byTask.set(task.id, task);
+  }
+  assert.equal(byTask.get('task-1').status, 'completed');
+  assert.equal(byTask.get('task-2').status, 'pending');
+  assert.equal(result.events.some((event) => event.type === 'team/mode'), true, 'team mode selection remains present');
+});
+
+test('merge: only the newest self-owned team board is adopted when several participants have one', () => {
+  const target = sessionWithTeamBoard('session-board-a', 1_000_000, [
+    { type: 'team/mode', data: { enabled: true } },
+    teamTaskData('session-board-a', { id: 'task-1', revision: 1, subject: '目标自有任务' }),
+    teamTaskData('session-board-a', { id: 'task-1', revision: 2, subject: '目标自有任务', status: 'completed' }),
+  ]);
+  const source = sessionWithTeamBoard('session-board-b', 2_000_000, [
+    { type: 'team/mode', data: { enabled: true } },
+    teamTaskData('session-board-b', { id: 'task-1', revision: 1, subject: '最新自有任务' }),
+    teamTaskData('session-board-b', { id: 'task-1', revision: 2, subject: '最新自有任务', status: 'in_progress' }),
+    teamTaskData('session-board-b', { id: 'task-1', revision: 3, subject: '最新自有任务', status: 'completed' }),
+  ]);
+  const result = mergeLogs({ target, sources: [source], preset: 'standard', newId: 'session-board-merged', cwd: 'C:\\work', createdAt: 9_000_000, now: 9_000_000 });
+  assert.equal(result.report.teamBoardDonor, source.id, 'the newest self-owned board wins over the older target board');
+  const tasks = result.events.filter((event) => event.type === 'team/task');
+  assert.equal(tasks.length, 5);
+  assert.equal(tasks.filter((event) => event.data.teamId === source.id).length, 0);
+  assert.deepEqual(tasks.filter((event) => event.data.teamId === 'session-board-a').map((event) => `${event.data.task.id}@${event.data.task.revision}`), ['task-1@1', 'task-1@2'], 'the older target board stays historical under its original teamId');
+  assert.deepEqual(tasks.filter((event) => event.data.teamId === 'session-board-merged').map((event) => `${event.data.task.id}@${event.data.task.revision}:${event.data.task.status}`), ['task-1@1:pending', 'task-1@2:in_progress', 'task-1@3:completed'], 'the adopted board keeps revision continuity without mixing boards');
+});
+
+test('merge: team/task audit records are kept but do not stretch a session effective range', () => {
+  const lateTaskTime = 9_000_000;
+  const session = sessionWithTeamBoard('session-team-time', 1_000_000, [
+    { ...teamTaskData('session-team-time', { id: 'task-1', revision: 1 }), time: lateTaskTime },
+  ]);
+  const range = sessionTimeRange(session.header, session.events);
+  assert.ok(range.end < lateTaskTime, 'a late task-board update does not extend the effective time range');
+  assert.equal(session.events.some((event) => event.type === 'team/task'), true);
 });

@@ -47,6 +47,8 @@ const sandbox = {
 sandbox.globalThis = sandbox;
 const fetchCalls = [];
 let stopResponse = { status: 200, payload: { ok: true, results: [] } };
+let deleteResponse = { status: 200, payload: { ok: true, results: [] } };
+let moveResponse = { status: 200, payload: { ok: true, results: [] } };
 sandbox.fetch = async function (url, init) {
   const body = init && typeof init.body === 'string' ? JSON.parse(init.body) : null;
   fetchCalls.push({ url: String(url), body });
@@ -55,6 +57,12 @@ sandbox.fetch = async function (url, init) {
   if (String(url).endsWith('/stop')) {
     status = stopResponse.status;
     payload = stopResponse.payload;
+  } else if (String(url).endsWith('/delete')) {
+    status = deleteResponse.status;
+    payload = deleteResponse.payload;
+  } else if (String(url).endsWith('/move')) {
+    status = moveResponse.status;
+    payload = moveResponse.payload;
   } else if (String(url).endsWith('/list')) {
     payload = { ok: true, version: 'test', sessions: [], workspaces: [], archivedSessionIds: [], cache: null };
   } else {
@@ -66,7 +74,7 @@ sandbox.fetch = async function (url, init) {
 // bundle's public shape. The injected statement only reads factory bindings.
 const testableSource = source.replace(
   '    function visibleSessions(state) {',
-  '    window.__dsmeTestHooks = { visibleSessions: visibleSessions, sessionMatchesFilters: sessionMatchesFilters, initialState: initialState, store: store, sessionSelectionModel: sessionSelectionModel, selectAllIds: selectAllIds, dependentContextIds: dependentContextIds, canStopSession: canStopSession, stopSessions: stopSessions, StopDialog: StopDialog };\n    function visibleSessions(state) {',
+  '    window.__dsmeTestHooks = { visibleSessions: visibleSessions, sessionMatchesFilters: sessionMatchesFilters, initialState: initialState, store: store, sessionSelectionModel: sessionSelectionModel, selectAllIds: selectAllIds, dependentContextIds: dependentContextIds, canStopSession: canStopSession, stopSessions: stopSessions, deleteSessions: deleteSessions, StopDialog: StopDialog, workspaceDirectoryPaths: workspaceDirectoryPaths, MoveDialog: MoveDialog, moveSessions: moveSessions };\n    function visibleSessions(state) {',
 );
 assert.notEqual(testableSource, source, 'pure session-view hooks located');
 vm.runInNewContext(testableSource, sandbox, { filename: 'lib/client.js' });
@@ -131,7 +139,7 @@ const workspaceMenu = menus.find((menu) => menu.target === 'workspace');
 assert.ok(sessionMenu && workspaceMenu, 'both context menus registered');
 
 const sessionActions = sessionMenu.resolve({ sessionId: 'abc', displayTitle: 'Demo' });
-assert.equal(Array.from(sessionActions, (action) => action.id).join(','), 'dsme.merge,dsme.move,dsme.backup,dsme.delete');
+assert.equal(Array.from(sessionActions, (action) => action.id).join(','), 'dsme.stop,dsme.merge,dsme.move,dsme.backup,dsme.delete');
 for (const action of Array.from(sessionActions)) assert.equal(typeof action.run, 'function');
 assert.ok(styleElements[0].textContent.includes('.dsme-merge-order'), 'stylesheet carries merge dialog rules');
 
@@ -231,6 +239,9 @@ const selectionFixtures = [
 ];
 const selectState = { ...initialState, loaded: true, sessions: selectionFixtures, showSubagentSessions: true };
 const shownIdleIds = [selParent, selExtra, selLiveChild, selGrandChild, selOrphanChild, selOrphanGrand, selDetached];
+const selHeldRoot = 'session-select-held';
+const heldSession = { id: selHeldRoot, title: '未运行但仍被占用的普通会话', subagent: false, archived: false, running: false, live: true, rootSessionId: selHeldRoot, workspaceId: 'w1' };
+const heldState = { ...selectState, sessions: [...selectionFixtures, heldSession] };
 
 // Default view still hides subagent contexts; Select all never reaches rows
 // the user cannot see or rows whose checkbox is disabled because they run.
@@ -311,22 +322,37 @@ assert.deepEqual(liveChildMenu.map((action) => action.id), ['dsme.backup', 'dsme
 assert.equal(liveChildMenu.find((action) => action.id === 'dsme.delete').disabled, true, 'a child whose parent still exists is not deleted alone');
 assert.match(liveChildMenu.find((action) => action.id === 'dsme.delete').label, /父会话/);
 const parentMenu = Array.from(sessionMenu.resolve({ sessionId: selParent }));
-assert.deepEqual(parentMenu.map((action) => action.id), ['dsme.merge', 'dsme.move', 'dsme.backup', 'dsme.delete']);
+assert.deepEqual(parentMenu.map((action) => action.id), ['dsme.stop', 'dsme.merge', 'dsme.move', 'dsme.backup', 'dsme.delete']);
 assert.equal(parentMenu.find((action) => action.id === 'dsme.delete').disabled, false);
 const runningChildMenu = Array.from(sessionMenu.resolve({ sessionId: selRunningChild }));
 assert.equal(runningChildMenu.find((action) => action.id === 'dsme.delete').disabled, true, 'running child is never deletable');
 
 // ---------------------------------------------------------------------------
-// v0.4.5: manually stop a running session. Only ordinary running rows get the
-// action; the menu opens a second-confirmation dialog which stays disabled
-// until the explicit acknowledgement checkbox is ticked.
+// v0.4.6: stop running sessions and release non-running but live (held)
+// sessions. Ordinary sessions get either the row "Stop"/"Release" action or
+// the context-menu recovery entry; subagent/side contexts never do. Both open
+// a second-confirmation dialog that stays disabled until the explicit
+// acknowledgement checkbox is ticked.
 // ---------------------------------------------------------------------------
-const { canStopSession, stopSessions, StopDialog } = hooks;
+const { canStopSession, stopSessions, deleteSessions, StopDialog } = hooks;
 assert.equal(canStopSession(selectionFixtures.find((session) => session.id === selRunningRoot)), true, 'ordinary running session can be stopped');
-assert.equal(canStopSession(selectionFixtures.find((session) => session.id === selParent)), false, 'idle session has no stop action');
+assert.equal(canStopSession(selectionFixtures.find((session) => session.id === selParent)), false, 'idle session without a live holder has no row stop/release action');
+assert.equal(canStopSession(heldSession), true, 'non-running but live (held) ordinary session can be released');
+assert.equal(canStopSession({ ...heldSession, id: 'held-side', origin: 'side', subagent: false }), false, 'held side context follows its parent and cannot be released separately');
 assert.equal(canStopSession(selectionFixtures.find((session) => session.id === selRunningChild)), false, 'subagent context follows its parent and cannot be stopped separately');
+assert.equal(canStopSession({ ...heldSession, id: 'held-subagent', subagent: true, origin: 'subagent' }), false, 'held subagent context follows its parent and cannot be released separately');
 assert.equal(canStopSession({ id: 'side-running', origin: 'side', subagent: false, running: true }), false, 'side context follows its parent and cannot be stopped separately');
 assert.equal(canStopSession(null), false);
+
+store.state = { ...heldState };
+const heldMenu = Array.from(sessionMenu.resolve({ sessionId: selHeldRoot }));
+assert.deepEqual(heldMenu.map((action) => action.id), ['dsme.stop', 'dsme.merge', 'dsme.move', 'dsme.backup', 'dsme.delete'], 'held ordinary row exposes release before the other actions');
+const heldAction = heldMenu.find((action) => action.id === 'dsme.stop');
+assert.equal(heldAction.danger, true);
+assert.match(heldAction.label, /释放被占用的会话/, 'held row menu uses release wording');
+heldAction.run();
+assert.equal(store.state.dialog.kind, 'stop');
+assert.deepEqual(Array.from(store.state.dialog.ids), [selHeldRoot]);
 
 store.state = { ...selectState };
 const runningRootMenu = Array.from(sessionMenu.resolve({ sessionId: selRunningRoot }));
@@ -334,14 +360,18 @@ assert.deepEqual(runningRootMenu.map((action) => action.id), ['dsme.stop', 'dsme
 const stopAction = runningRootMenu.find((action) => action.id === 'dsme.stop');
 assert.equal(stopAction.danger, true);
 assert.equal(typeof stopAction.run, 'function');
+assert.match(stopAction.label, /停止运行中的会话/, 'running row menu uses stop wording');
 assert.equal(runningChildMenu.some((action) => action.id === 'dsme.stop'), false, 'running subagent menu has no independent stop action');
-assert.equal(parentMenu.some((action) => action.id === 'dsme.stop'), false, 'idle menu does not offer stop');
+const idleStopAction = parentMenu.find((action) => action.id === 'dsme.stop');
+assert.ok(idleStopAction, 'idle ordinary menu still offers a recovery release entry, even without a live marker');
+assert.equal(idleStopAction.danger, true);
+assert.match(idleStopAction.label, /释放会话占用/);
 stopAction.run();
 assert.equal(store.state.dialog.kind, 'stop');
 assert.deepEqual(Array.from(store.state.dialog.ids), [selRunningRoot]);
 
 const stopDialog = StopDialog({ ids: [selRunningRoot] });
-assert.match(stopDialog.props.title, /再次确认/);
+assert.match(stopDialog.props.title, /再次确认：停止运行中的会话/);
 const [stopCancel, stopConfirm] = stopDialog.props.footer;
 assert.equal(stopCancel.props.disabled, false, 'cancel is always available');
 assert.equal(stopConfirm.props.disabled, true, 'final danger button is disabled until acknowledgement');
@@ -361,19 +391,41 @@ const findNodes = (node, predicate, out = []) => {
   return out;
 };
 const stopText = collectText(stopDialog.children);
-assert.match(stopText, /没有智能体正在为这个会话运行/, 'dialog warns to ensure no agent is running');
+assert.match(stopText, /没有智能体或后台任务正在为这个会话运行/, 'dialog warns to ensure no agent or background task is running');
 assert.match(stopText, /丢弃尚未处理的排队输入/, 'dialog explains queued input is discarded');
 assert.match(stopText, /外部副作用无法撤销/, 'dialog warns about irreversible external side effects');
-assert.match(collectText(stopConfirm.children), /确认停止会话/, 'final button carries an explicit confirm label');
+assert.match(collectText(stopConfirm.children), /确认停止并释放/, 'final button carries an explicit confirm label');
 const ackBoxes = findNodes(stopDialog.children, (node) => node.type === 'input' && node.props && node.props.type === 'checkbox');
 assert.equal(ackBoxes.length, 1, 'dialog has one acknowledgement checkbox');
 assert.equal(ackBoxes[0].props.checked, false, 'acknowledgement starts unticked');
 assert.equal(typeof ackBoxes[0].props.onChange, 'function');
 assert.ok(source.includes('disabled: !acknowledged'), 'confirm button is gated by the acknowledgement state');
 assert.ok(source.includes("setAcknowledged(event.target.checked)"), 'checkbox updates acknowledgement only from an explicit click');
-assert.ok(source.includes("openDialog({ kind: 'stop', ids: [session.id] })"), 'row Stop button opens the confirmation dialog');
-assert.ok(source.includes("canStopSession(session)"), 'row gates the Stop button with the ordinary-running rule');
+assert.ok(source.includes("openDialog({ kind: 'stop', ids: [session.id] })"), 'row Stop/Release button opens the confirmation dialog');
+assert.ok(source.includes("canStopSession(session)"), 'row gates the Stop/Release button with the ordinary stop-or-release rule');
 assert.ok(source.includes("postJson('stop', { ids: ids, confirm: true })"), 'client sends explicit confirmation to the host');
+assert.ok(source.includes("Badge({ tone: 'held' }, L('占用中', 'Held'))"), 'held rows render the occupied badge');
+assert.ok(source.includes("L('释放', 'Release')"), 'held rows expose the row release button');
+assert.ok(source.includes("L('释放被占用的会话…', 'Release held session…')"), 'held menu uses release wording');
+assert.ok(source.includes("L('释放会话占用（若被锁）…', 'Release session hold (if locked)…')"), 'other ordinary rows keep the recovery release entry');
+
+store.state = { ...heldState };
+const heldDialog = StopDialog({ ids: [selHeldRoot] });
+assert.match(heldDialog.props.title, /再次确认：释放会话占用/, 'non-running target opens the release confirmation');
+const [heldCancel, heldConfirm] = heldDialog.props.footer;
+assert.equal(heldCancel.props.disabled, false, 'cancel is always available for release');
+assert.equal(heldConfirm.props.disabled, true, 'release confirmation is disabled until acknowledgement');
+assert.match(heldConfirm.props.className, /\bdanger\b/, 'release confirmation uses the danger style');
+const heldText = collectText(heldDialog.children);
+assert.match(heldText, /没有智能体或后台任务正在为这个会话运行/, 'release dialog warns about agents and background tasks');
+assert.match(heldText, /占用中/, 'release dialog explains the held state');
+assert.match(heldText, /不会删除会话日志/, 'release dialog states the session log is left untouched');
+assert.match(heldText, /丢弃尚未处理的排队输入/, 'release dialog explains queued input is discarded');
+assert.match(collectText(heldConfirm.children), /确认释放会话占用/, 'release confirmation carries an explicit label');
+const heldAck = findNodes(heldDialog.children, (node) => node.type === 'input' && node.props && node.props.type === 'checkbox');
+assert.equal(heldAck.length, 1, 'release dialog has one acknowledgement checkbox');
+assert.equal(heldAck[0].props.checked, false, 'release acknowledgement starts unticked');
+assert.equal(typeof heldAck[0].props.onChange, 'function');
 
 store.state = { ...selectState };
 fetchCalls.length = 0;
@@ -385,7 +437,31 @@ assert.equal(await stopSessions([selRunningRoot]), true, 'released stop succeeds
 assert.equal(fetchCalls[0].url, '/api/session-manager-enhanced/stop');
 assert.deepEqual(fetchCalls[0].body, { ids: [selRunningRoot], confirm: true }, 'request carries explicit confirm:true');
 assert.ok(fetchCalls.some((call) => call.url.endsWith('/list')), 'success refreshes the session list');
-assert.match(store.state.toast.message, /释放写入句柄/, 'success reports that the write holder was released');
+assert.match(store.state.toast.message, /已释放会话占用与写入句柄/, 'success reports that the write holder was released');
+assert.equal(store.state.toast.tone, 'info');
+assert.equal(store.state.busy, null);
+
+store.state = { ...heldState };
+fetchCalls.length = 0;
+stopResponse = {
+  status: 200,
+  payload: { ok: true, results: [{ id: selHeldRoot, ok: true, value: { sessionId: selHeldRoot, stopped: true, wasRunning: false, alreadyInactive: false, cancelRequested: false, released: true, releaseMode: 'session-detach', warnings: [] } }] },
+};
+assert.equal(await stopSessions([selHeldRoot]), true, 'release of a non-running held session succeeds');
+assert.equal(fetchCalls[0].url, '/api/session-manager-enhanced/stop');
+assert.deepEqual(fetchCalls[0].body, { ids: [selHeldRoot], confirm: true }, 'release request carries explicit confirm:true');
+assert.match(store.state.toast.message, /已释放会话占用与写入句柄/, 'release reports that the write holder was released');
+assert.equal(store.state.toast.tone, 'info');
+assert.equal(store.state.busy, null);
+
+store.state = { ...selectState };
+fetchCalls.length = 0;
+stopResponse = {
+  status: 200,
+  payload: { ok: true, results: [{ id: selParent, ok: true, value: { sessionId: selParent, stopped: false, wasRunning: false, alreadyInactive: true, cancelRequested: false, released: true, warnings: [] } }] },
+};
+assert.equal(await stopSessions([selParent]), true, 'an idle session without a live holder is an idempotent no-op');
+assert.match(store.state.toast.message, /没有检测到本进程可释放的实时持有/, 'no-op explains that no live holder was found');
 assert.equal(store.state.toast.tone, 'info');
 assert.equal(store.state.busy, null);
 
@@ -395,15 +471,109 @@ stopResponse = {
 };
 assert.equal(await stopSessions([selRunningRoot]), false, 'unreleased writer is reported as partial failure');
 assert.equal(store.state.toast.tone, 'warn');
-assert.match(store.state.toast.message, /写入句柄未在等待时间内释放/);
+assert.match(store.state.toast.message, /写入句柄未在等待时间内关闭/);
 
 fetchCalls.length = 0;
 stopResponse = { status: 409, payload: { ok: false, error: { code: 'stop-timeout', message: 'session still running' } } };
 assert.equal(await stopSessions([selRunningRoot]), false, 'host refusal is reported as failure');
 assert.equal(fetchCalls.length, 1, 'failed stop does not pretend to refresh');
 assert.equal(store.state.toast.tone, 'error');
-assert.match(store.state.toast.message, /停止失败: session still running/);
+assert.match(store.state.toast.message, /停止\/释放失败: session still running/);
 assert.equal(store.state.busy, null);
+
+fetchCalls.length = 0;
+stopResponse = {
+  status: 200,
+  payload: { ok: true, results: [{ id: selHeldRoot, ok: false, error: { code: 'stop-busy', message: 'write handle is still held by another process' } }] },
+};
+assert.equal(await stopSessions([selHeldRoot]), false, 'a write handle owned outside this process is reported as failure');
+assert.equal(fetchCalls.length, 1, 'stop-busy does not refresh on total failure');
+assert.equal(store.state.toast.tone, 'error');
+assert.match(store.state.toast.message, /另一个 DSH 窗口或进程/, 'stop-busy explains that another window or process may hold the write handle');
+assert.equal(store.state.busy, null);
+
+store.state = { ...selectState };
+fetchCalls.length = 0;
+deleteResponse = {
+  status: 200,
+  payload: { ok: true, results: [{ id: selParent, ok: false, error: { code: 'delete-busy', message: 'Cannot delete session ' + selParent + ': session is already owned by an active write handle' } }] },
+};
+await deleteSessions([selParent], false);
+assert.equal(store.state.toast.tone, 'error');
+assert.match(store.state.toast.message, /删除失败/, 'delete failure is reported');
+assert.match(store.state.toast.message, /仍被写入句柄占用/, 'delete-busy toast explains the write-handle blocking');
+assert.match(store.state.toast.message, /释放占用/, 'delete-busy toast points to the non-running release action');
+assert.ok(fetchCalls.some((call) => call.url.endsWith('/list')), 'failed delete refreshes the list so live markers and actions update');
+assert.equal(store.state.busy, null);
+
+// ---------------------------------------------------------------------------
+// Move dialog: DSH 0.4 workspaces are selected by id, may own several
+// directories, and may share a directory with another workspace.
+// ---------------------------------------------------------------------------
+const workspaceDirs = hooks.workspaceDirectoryPaths;
+assert.deepEqual(Array.from(workspaceDirs({ id: 'a', path: 'D:\\Shared', directories: ['D:\\Shared', 'D:\\Added'] })), ['D:\\Shared', 'D:\\Added'], 'multi-directory workspaces keep every directory');
+assert.deepEqual(Array.from(workspaceDirs({ id: 'b', path: 'D:\\Shared' })), ['D:\\Shared'], 'single-directory workspaces fall back to path');
+assert.deepEqual(Array.from(workspaceDirs({ id: 'c', directories: ['d:\\shared', 'D:\\Shared', 'D:\\Added'] })), ['d:\\shared', 'D:\\Added'], 'duplicate directory spellings are collapsed');
+assert.deepEqual(Array.from(workspaceDirs(null)), []);
+assert.deepEqual(Array.from(workspaceDirs({ id: 'd' })), [], 'a workspace without directories is not offered as a target');
+
+const moveWorkspaces = [
+  { id: 'ws-shared-a', title: '多目录工作区', path: 'D:\\Shared', directories: ['D:\\Shared', 'D:\\Added'] },
+  { id: 'ws-shared-b', title: '共享主目录工作区', path: 'D:\\Shared' },
+];
+store.state = { ...selectState, workspaces: moveWorkspaces };
+const moveDialog = hooks.MoveDialog({ ids: [selParent] });
+const moveSelects = findNodes(moveDialog.children, (node) => node.type === 'select');
+assert.equal(moveSelects.length, 2, 'the move dialog renders a workspace chooser and a directory chooser');
+const workspaceSelect = moveSelects[0];
+const workspaceOptions = findNodes(workspaceSelect.children, (node) => node.type === 'option');
+assert.deepEqual(workspaceOptions.map((option) => option.props.value), ['ws-shared-a', 'ws-shared-b'], 'workspaces are keyed and submitted by id even when they share one path');
+assert.equal(workspaceSelect.props.value, 'ws-shared-a', 'a candidate workspace is selected by default');
+const directorySelect = moveSelects[1];
+const directoryOptions = findNodes(directorySelect.children, (node) => node.type === 'option');
+assert.deepEqual(directoryOptions.map((option) => option.props.value), ['D:\\Shared', 'D:\\Added'], 'the added directory is selectable');
+assert.equal(directorySelect.props.value, 'D:\\Shared', 'the workspace main directory is selected by default');
+const moveText = collectText(moveDialog.children);
+assert.match(moveText, /不会重复记账/, 'the dialog explains same-workspace directory changes are not double-accounted');
+assert.match(moveText, /请直接选择目标工作区/, 'the dialog explains how to resolve a shared directory');
+assert.match(moveText, /3 个子智能体上下文会一并迁移/, 'the dialog reports the dependent context tree that follows the selected root');
+assert.match(moveText, /再次移动会补齐仍留在旧目录的子智能体上下文/, 'the dialog explains repeat moves heal stranded contexts');
+
+const [moveCancel, moveConfirm] = moveDialog.props.footer;
+assert.equal(moveCancel.props.disabled, false);
+assert.equal(moveConfirm.props.disabled, false, 'a workspace and directory are ready to submit');
+
+store.state = { ...selectState, workspaces: moveWorkspaces };
+fetchCalls.length = 0;
+moveResponse = {
+  status: 200,
+  payload: { ok: true, results: [{ id: selParent, ok: true, value: { sessionId: selParent, moved: true, to: 'D:\\Shared', workspaceId: 'ws-shared-a' } }] },
+};
+moveConfirm.props.onClick();
+await new Promise((resolve) => setImmediate(resolve));
+assert.equal(fetchCalls[0].url, '/api/session-manager-enhanced/move');
+assert.deepEqual(fetchCalls[0].body, { ids: [selParent], targetPath: 'D:\\Shared', targetWorkspaceId: 'ws-shared-a' }, 'the dialog submits the workspace id together with its selected directory');
+assert.ok(fetchCalls.some((call) => call.url.endsWith('/list')), 'a successful move refreshes the list');
+
+store.state = { ...selectState, workspaces: moveWorkspaces };
+fetchCalls.length = 0;
+moveResponse = {
+  status: 200,
+  payload: { ok: true, results: [{ id: selParent, ok: true, value: { sessionId: selParent, moved: true, to: 'D:\\Custom', workspaceId: 'ws-shared-a' } }] },
+};
+await hooks.moveSessions([selParent], 'D:\\Custom', undefined);
+assert.deepEqual(fetchCalls[0].body, { ids: [selParent], targetPath: 'D:\\Custom' }, 'a custom path does not send a workspace id');
+
+store.state = { ...selectState, workspaces: moveWorkspaces };
+fetchCalls.length = 0;
+moveResponse = {
+  status: 200,
+  payload: { ok: true, results: [{ id: selParent, ok: true, value: { sessionId: selParent, moved: false, contextsMoved: 3, to: 'D:\\Shared', workspaceId: 'ws-shared-a' } }] },
+};
+await hooks.moveSessions([selParent], 'D:\\Shared', 'ws-shared-a');
+assert.match(store.state.toast.message, /连同 3 个子智能体上下文/, 'the move toast reports relocated dependent contexts, including repair-only moves');
+assert.match(store.state.toast.message, /已移动 1 个会话/, 'the root result is still summarized');
+
 store.state = { ...initialState };
 
 console.log('client bundle smoke test passed');

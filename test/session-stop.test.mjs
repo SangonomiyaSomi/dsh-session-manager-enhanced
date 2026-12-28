@@ -10,11 +10,13 @@ function deferred() {
 }
 
 function makeRuntime(options = {}) {
+  const agentPresent = options.sessionOnly !== true && options.live !== false
+  const sessionPresent = options.sessionOnly === true || options.live !== false
   const state = {
     status: options.status ?? 'running',
-    registered: options.live !== false,
-    sessionRegistered: options.live !== false,
-    activeWriter: options.activeWriter ?? (options.live !== false),
+    registered: agentPresent,
+    sessionRegistered: sessionPresent,
+    activeWriter: options.activeWriter ?? (agentPresent || sessionPresent),
     releasedAfterDetach: options.releasedAfterDetach !== false,
     detachReleaseDelayMs: options.detachReleaseDelayMs ?? 0,
   }
@@ -54,6 +56,7 @@ function makeRuntime(options = {}) {
     id,
     session,
     detach() {
+      if (options.sessionDetachThrows) throw new Error('session detach refused')
       if (sessionStore.get(id) !== sessionEntry) return
       calls.sessionDetach += 1
       sessionStore.delete(id)
@@ -243,4 +246,38 @@ test('cancel failure is kept as a warning when the stop provider still stops the
   assert.equal(result.stopped, true)
   assert.equal(result.released, true)
   assert.ok(result.warnings.some(warning => /cancel failed: cancel refused/.test(warning)))
+})
+
+test('an idle published Session without a live Agent releases its writer and unblocks deletion', async () => {
+  const runtime = makeRuntime({ sessionOnly: true })
+  const result = await stopLiveSession(runtime.ctx, runtime.id, { releaseTimeoutMs: 100, pollMs: 2 })
+  assert.equal(result.sessionId, runtime.id)
+  assert.equal(result.stopped, true)
+  assert.equal(result.wasRunning, false)
+  assert.equal(result.alreadyInactive, false)
+  assert.equal(result.cancelRequested, false)
+  assert.equal(result.released, true)
+  assert.equal(result.releaseMode, 'session-detach')
+  assert.deepEqual(result.warnings, [])
+  assert.equal(runtime.calls.agentDetach, 0)
+  assert.equal(runtime.calls.sessionDetach, 1)
+  assert.equal(runtime.calls.scopeDispose, 0)
+  assert.equal(runtime.state.activeWriter, false)
+  assert.equal(runtime.calls.cancel.length, 0)
+  assert.equal(runtime.calls.parallel.length, 0)
+  assert.ok(runtime.calls.probes >= 1)
+  assert.equal(runtime.calls.probeReleases, 1, 'only the successful writer reservation is released')
+})
+
+test('a published Session whose detach fails is reported as stop-failed and keeps its writer', async () => {
+  const runtime = makeRuntime({ sessionOnly: true, sessionDetachThrows: true })
+  await assert.rejects(stopLiveSession(runtime.ctx, runtime.id, { releaseTimeoutMs: 50, pollMs: 2 }), error => {
+    assert.equal(error.code, 'stop-failed')
+    assert.match(error.message, /Could not release the live Session holder/)
+    return true
+  })
+  assert.equal(runtime.calls.sessionDetach, 0)
+  assert.equal(runtime.calls.probes, 0)
+  assert.equal(runtime.state.sessionRegistered, true)
+  assert.equal(runtime.state.activeWriter, true)
 })

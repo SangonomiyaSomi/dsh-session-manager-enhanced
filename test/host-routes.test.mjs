@@ -1640,6 +1640,7 @@ test('host stop requires explicit confirmation, releases a live running session 
   assert.equal(activeWriters.has(id), true)
   const before = await host.call('list', {})
   assert.equal(before.json.sessions.find(row => row.id === id).running, true)
+  assert.equal(before.json.sessions.find(row => row.id === id).live, true)
 
   const stopped = await host.call('stop', { ids: [id], confirm: true })
   assert.equal(stopped.status, 200, JSON.stringify(stopped.json))
@@ -1665,6 +1666,7 @@ test('host stop requires explicit confirmation, releases a live running session 
   assert.equal(sessions.get(id), undefined)
   const after = await host.call('list', {})
   assert.equal(after.json.sessions.find(row => row.id === id).running, false)
+  assert.equal(after.json.sessions.find(row => row.id === id).live, false)
 
   // With the live holder and write ownership released, the normal deletion
   // path succeeds. Stop itself never deletes or truncates the log.
@@ -1703,4 +1705,572 @@ test('host stop refuses dependent subagent and side contexts before touching the
   assert.equal(cancelled, 0)
   assert.equal(parallel, 0)
   assert.equal((await host.listLogs()).length, 2)
+})
+
+test('host marks non-running held sessions live, releases idle live and published Session holders, then deletes them', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'dsme-stop-held-'))
+  const workspaceA = join(root, 'workspace-a')
+  await mkdir(workspaceA, { recursive: true })
+  const canonicalA = await realpath(workspaceA)
+  const host = makeModernHost(root, [canonicalA])
+  t.after(async () => { await rm(root, { recursive: true, force: true }) })
+  const idleLiveId = 'session-00000000-0000-4000-8000-000000000902'
+  const sessionOnlyId = 'session-00000000-0000-4000-8000-000000000903'
+  const plainId = 'session-00000000-0000-4000-8000-000000000904'
+  const idleHeader = ordinaryHeader(idleLiveId, canonicalA, 100)
+  const sessionOnlyHeader = ordinaryHeader(sessionOnlyId, canonicalA, 101)
+  const plainHeader = ordinaryHeader(plainId, canonicalA, 102)
+  await writeSession(root, idleHeader, eventLines([plainMessage(1797000000101, 'idle live')]))
+  await writeSession(root, sessionOnlyHeader, eventLines([plainMessage(1797000000102, 'published session')]))
+  await writeSession(root, plainHeader, eventLines([plainMessage(1797000000103, 'idle plain')]))
+
+  const activeWriters = new Set([idleLiveId, sessionOnlyId])
+  const calls = { cancel: [], parallel: [], scopeDispose: 0, agentDetach: 0, sessionDetach: 0, probes: 0, releases: 0 }
+  const sessionsById = new Map()
+  for (const header of [idleHeader, sessionOnlyHeader]) {
+    const session = { id: header.id, header }
+    const entry = {
+      id: header.id,
+      session,
+      detach() {
+        if (sessions.store.get(header.id) !== entry) return
+        calls.sessionDetach += 1
+        sessions.store.delete(header.id)
+        activeWriters.delete(header.id)
+      },
+    }
+    sessionsById.set(header.id, entry)
+  }
+  const sessions = { store: new Map(sessionsById), get(value) { return this.store.get(value)?.session } }
+  const idleSession = sessionsById.get(idleLiveId).session
+  const idleAgent = {
+    id: idleLiveId,
+    session: idleSession,
+    status: 'idle',
+    scope: { async dispose() { calls.scopeDispose += 1 } },
+    cancel(options) { calls.cancel.push(options) },
+    whenIdle() { return Promise.resolve() },
+  }
+  const agentEntry = { id: idleLiveId, agent: idleAgent }
+  const agents = {
+    store: new Map([[idleLiveId, agentEntry]]),
+    get(value) { return this.store.get(value)?.agent },
+    detachEntered(entry) {
+      if (this.store.get(entry.id) !== entry) return
+      calls.agentDetach += 1
+      this.store.delete(entry.id)
+    },
+  }
+  host.services.agents = agents
+  host.services.sessions = sessions
+  host.ctx.parallel = async (name, payload) => { calls.parallel.push({ name, payload }) }
+  host.services.sessionPersistence.reserveDeletion = async value => {
+    calls.probes += 1
+    if (activeWriters.has(value)) {
+      const error = new Error(`session "${value}" is already owned by an active write handle`)
+      error.name = 'SessionAlreadyOwnedError'
+      throw error
+    }
+    return { async delete() { throw new Error('stop must never delete session history') }, async release() { calls.releases += 1 } }
+  }
+  host.registry.deleteSession = async value => {
+    if (activeWriters.has(value)) {
+      const error = new Error(`session "${value}" is already owned by an active write handle`)
+      error.name = 'SessionAlreadyOwnedError'
+      throw error
+    }
+    const entry = (await host.listLogs()).find(candidate => candidate.header.id === value)
+    if (entry) await rm(dirname(entry.logPath), { recursive: true, force: true })
+    for (const entity of host.registry.entities.values()) entity.sessionIds = entity.sessionIds.filter(item => item !== value)
+    host.registry.headers.delete(value)
+    return [value]
+  }
+
+  const before = await host.call('list', {})
+  assert.equal(before.status, 200, JSON.stringify(before.json))
+  const rows = new Map(before.json.sessions.map(row => [row.id, row]))
+  assert.equal(rows.get(idleLiveId).running, false, 'idle live session is not reported as running')
+  assert.equal(rows.get(idleLiveId).live, true, 'idle live session is reported as held live')
+  assert.equal(rows.get(sessionOnlyId).running, false)
+  assert.equal(rows.get(sessionOnlyId).live, true, 'published Session without an Agent is still live')
+  assert.equal(rows.get(plainId).running, false)
+  assert.equal(rows.get(plainId).live, false, 'ordinary stored session without a live holder is not marked live')
+
+  // A generic recovery entry on a non-live session changes nothing.
+  const noop = await host.call('stop', { ids: [plainId], confirm: true })
+  assert.equal(noop.status, 200, JSON.stringify(noop.json))
+  assert.equal(noop.json.results[0].ok, true, JSON.stringify(noop.json.results[0]))
+  assert.equal(noop.json.results[0].value.alreadyInactive, true)
+  assert.equal(noop.json.results[0].value.released, true)
+  assert.equal(calls.cancel.length, 0)
+  assert.equal(calls.parallel.length, 0)
+
+  const confirmed = await host.call('stop', { ids: [idleLiveId, sessionOnlyId], confirm: true })
+  assert.equal(confirmed.status, 200, JSON.stringify(confirmed.json))
+  const idleResult = confirmed.json.results.find(item => item.id === idleLiveId)
+  const publishedResult = confirmed.json.results.find(item => item.id === sessionOnlyId)
+  assert.equal(idleResult.ok, true, JSON.stringify(idleResult))
+  assert.equal(idleResult.value.stopped, true)
+  assert.equal(idleResult.value.wasRunning, false)
+  assert.equal(idleResult.value.alreadyInactive, false)
+  assert.equal(idleResult.value.cancelRequested, false)
+  assert.equal(idleResult.value.released, true)
+  assert.equal(idleResult.value.releaseMode, 'scope-dispose')
+  assert.deepEqual(idleResult.value.warnings, [])
+  assert.equal(publishedResult.ok, true, JSON.stringify(publishedResult))
+  assert.equal(publishedResult.value.stopped, true)
+  assert.equal(publishedResult.value.wasRunning, false)
+  assert.equal(publishedResult.value.alreadyInactive, false)
+  assert.equal(publishedResult.value.cancelRequested, false)
+  assert.equal(publishedResult.value.released, true)
+  assert.equal(publishedResult.value.releaseMode, 'session-detach')
+  assert.deepEqual(publishedResult.value.warnings, [])
+  assert.equal(calls.cancel.length, 0, 'idle sessions are released without cancelling a turn')
+  assert.equal(calls.parallel.length, 0, 'idle releases do not broadcast a stop event')
+  assert.equal(calls.scopeDispose, 1)
+  assert.equal(calls.agentDetach, 1)
+  assert.equal(calls.sessionDetach, 2)
+  assert.equal(activeWriters.size, 0)
+  assert.equal(agents.get(idleLiveId), undefined)
+  assert.equal(sessions.get(idleLiveId), undefined)
+  assert.equal(sessions.get(sessionOnlyId), undefined)
+
+  const after = await host.call('list', {})
+  const afterRows = new Map(after.json.sessions.map(row => [row.id, row]))
+  assert.equal(afterRows.get(idleLiveId).running, false)
+  assert.equal(afterRows.get(idleLiveId).live, false)
+  assert.equal(afterRows.get(sessionOnlyId).running, false)
+  assert.equal(afterRows.get(sessionOnlyId).live, false)
+
+  // Both released sessions now delete normally; the untouched plain session stays.
+  assert.equal((await host.listLogs()).length, 3, 'stop itself never deletes logs')
+  const deleted = await host.call('delete', { ids: [idleLiveId, sessionOnlyId] })
+  assert.equal(deleted.status, 200, JSON.stringify(deleted.json))
+  for (const item of deleted.json.results) assert.equal(item.ok, true, JSON.stringify(item))
+  assert.deepEqual((await host.listLogs()).map(entry => entry.header.id), [plainId])
+})
+
+test('host move supports DSH 0.4 multi-directory workspaces, shared directories and same-workspace directory changes', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'dsme-multi-dir-'))
+  const shared = join(root, 'shared')
+  const added = join(root, 'added')
+  const other = join(root, 'other')
+  for (const path of [shared, added, other]) await mkdir(path, { recursive: true })
+  const canonicalShared = await realpath(shared)
+  const canonicalAdded = await realpath(added)
+  const canonicalOther = await realpath(other)
+  const host = makeModernHost(root, [canonicalShared, canonicalOther])
+  t.after(async () => { await rm(root, { recursive: true, force: true }) })
+
+  const entities = [...host.registry.entities.values()]
+  const entityA = entities[0]
+  const entityB = entities[1]
+  // wsA starts in `shared` and later gains `added`; wsB started in `other`
+  // but now lives in `shared`, so its legacy `path` is stale.
+  await host.registry.environments.setResources(entityA.defaultEnvironmentId, [
+    { kind: 'dir', path: canonicalShared },
+    { kind: 'dir', path: canonicalAdded },
+  ])
+  await host.registry.environments.setResources(entityB.defaultEnvironmentId, [
+    { kind: 'dir', path: canonicalShared },
+  ])
+  assert.equal(entityB.path, canonicalOther, 'the modern test keeps a stale legacy path on wsB')
+
+  await writeSession(root, { type: 'session', version: 4, id: 's-one', cwd: canonicalAdded, createdAt: 1, isSeeded: false, delegationDepth: 0 })
+  await writeSession(root, { type: 'session', version: 4, id: 's-two', cwd: canonicalShared, createdAt: 2, isSeeded: false, delegationDepth: 0 })
+  entityA.sessionIds.push('s-one', 's-two')
+
+  // list reports every environment directory and never lets a stale path hide it.
+  const listed = await host.call('list', {})
+  assert.equal(listed.status, 200)
+  const workspaceRows = new Map(listed.json.workspaces.map(row => [row.id, row]))
+  const rowA = workspaceRows.get(entityA.id)
+  const rowB = workspaceRows.get(entityB.id)
+  assert.equal(rowA.path, canonicalShared)
+  assert.deepEqual([...rowA.directories].sort(), [canonicalShared, canonicalAdded].sort(), 'all directories come from the live environment resources')
+  assert.equal(rowB.path, canonicalShared, 'a stale legacy path does not hide the current environment directory')
+  assert.equal(rowB.directories, undefined, 'a single-directory workspace keeps the legacy shape')
+
+  // Same workspace, another directory: allowed, and the workspace accounts it once.
+  const moved = await host.call('move', { ids: ['s-one'], targetWorkspaceId: entityA.id, targetPath: canonicalShared })
+  assert.equal(moved.status, 200, JSON.stringify(moved.json))
+  assert.equal(moved.json.targetWorkspaceId, entityA.id)
+  const first = moved.json.results[0]
+  assert.equal(first.ok, true, JSON.stringify(first))
+  assert.equal(first.value.from, canonicalAdded)
+  assert.equal(first.value.to, canonicalShared)
+  assert.equal(first.value.workspaceId, entityA.id)
+  assert.deepEqual(first.value.warnings, undefined)
+  assert.deepEqual(entityA.sessionIds, ['s-one', 's-two'], 'changing directory inside the same workspace does not double-account the session')
+  let log = (await host.listLogs()).find(entry => entry.header.id === 's-one')
+  assert.equal(log.header.cwd, canonicalShared)
+  assert.ok(log.logPath.includes(projectKey(canonicalShared)))
+  const firstListing = await host.call('list', {})
+  assert.equal(firstListing.json.sessions.find(row => row.id === 's-one').workspaceId, entityA.id)
+  assert.equal(firstListing.json.sessions.find(row => row.id === 's-one').cwd, canonicalShared)
+
+  // The exact same workspace + directory is a no-op.
+  const again = await host.call('move', { ids: ['s-one'], targetWorkspaceId: entityA.id, targetPath: canonicalShared })
+  assert.equal(again.status, 200)
+  assert.equal(again.json.results[0].ok, false)
+  assert.equal(again.json.results[0].error.code, 'already-in-workspace')
+
+  // A non-main directory of the selected workspace is a valid destination too.
+  const toAdded = await host.call('move', { ids: ['s-one'], targetWorkspaceId: entityA.id, targetPath: canonicalAdded })
+  assert.equal(toAdded.status, 200, JSON.stringify(toAdded.json))
+  assert.equal(toAdded.json.results[0].ok, true, JSON.stringify(toAdded.json))
+  assert.equal(toAdded.json.results[0].value.to, canonicalAdded)
+  log = (await host.listLogs()).find(entry => entry.header.id === 's-one')
+  assert.equal(log.header.cwd, canonicalAdded)
+  assert.ok(log.logPath.includes(projectKey(canonicalAdded)))
+  assert.deepEqual(entityA.sessionIds, ['s-one', 's-two'])
+
+  // Switching to another workspace that shares the same directory changes the
+  // durable account without moving the log or rewriting its header.
+  const switched = await host.call('move', { ids: ['s-two'], targetWorkspaceId: entityB.id, targetPath: canonicalShared })
+  assert.equal(switched.status, 200, JSON.stringify(switched.json))
+  assert.equal(switched.json.targetWorkspaceId, entityB.id)
+  const switchResult = switched.json.results[0]
+  assert.equal(switchResult.ok, true, JSON.stringify(switchResult))
+  assert.equal(switchResult.value.to, canonicalShared)
+  assert.equal(switchResult.value.workspaceId, entityB.id)
+  assert.equal(switchResult.value.moved, false, 'the log already lives in the shared bucket')
+  assert.deepEqual(entityA.sessionIds, ['s-one'])
+  assert.deepEqual(entityB.sessionIds, ['s-two'])
+  const switchedListing = await host.call('list', {})
+  assert.equal(switchedListing.json.sessions.find(row => row.id === 's-two').workspaceId, entityB.id)
+  assert.equal(switchedListing.json.sessions.find(row => row.id === 's-two').cwd, canonicalShared)
+  assert.equal(switchedListing.json.sessions.find(row => row.id === 's-one').workspaceId, entityA.id)
+
+  // A path-only move is refused instead of guessing between the two owners.
+  const beforeAmbiguous = (await host.call('list', {})).json.sessions.map(row => [row.id, row.workspaceId, row.cwd])
+  const ambiguous = await host.call('move', { ids: ['s-two'], targetPath: canonicalShared })
+  assert.equal(ambiguous.status, 409, JSON.stringify(ambiguous.json))
+  assert.equal(ambiguous.json.error.code, 'target-ambiguous')
+  assert.deepEqual(entityA.sessionIds, ['s-one'])
+  assert.deepEqual(entityB.sessionIds, ['s-two'])
+  assert.deepEqual((await host.call('list', {})).json.sessions.map(row => [row.id, row.workspaceId, row.cwd]), beforeAmbiguous)
+
+  // A directory that is not part of the explicitly selected workspace is refused.
+  const invalid = await host.call('move', { ids: ['s-two'], targetWorkspaceId: entityB.id, targetPath: canonicalAdded })
+  assert.equal(invalid.status, 400, JSON.stringify(invalid.json))
+  assert.equal(invalid.json.error.code, 'target-invalid')
+  assert.deepEqual(entityB.sessionIds, ['s-two'])
+  log = (await host.listLogs()).find(entry => entry.header.id === 's-two')
+  assert.equal(log.header.cwd, canonicalShared)
+
+  const unknown = await host.call('move', { ids: ['s-two'], targetWorkspaceId: 'ws-does-not-exist', targetPath: canonicalShared })
+  assert.equal(unknown.status, 400, JSON.stringify(unknown.json))
+  assert.equal(unknown.json.error.code, 'target-invalid')
+  assert.deepEqual(entityB.sessionIds, ['s-two'])
+})
+
+test('host move accepts a workspace id on DSH 0.3 single-directory workspaces', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'dsme-legacy-move-'))
+  const workspaceA = join(root, 'workspace-a')
+  const workspaceB = join(root, 'workspace-b')
+  await mkdir(workspaceA, { recursive: true })
+  await mkdir(workspaceB, { recursive: true })
+  const canonicalA = await realpath(workspaceA)
+  const canonicalB = await realpath(workspaceB)
+  const host = makeHost(root, [canonicalA, canonicalB])
+  t.after(async () => { await rm(root, { recursive: true, force: true }) })
+  await writeSession(root, { id: 's-legacy', version: 4, cwd: canonicalA, createdAt: 1, title: 'Legacy' })
+  const entityA = host.registry.get(canonicalA)
+  const entityB = host.registry.get(canonicalB)
+  assert.equal(host.registry.environments, undefined, 'the DSH 0.3 stand-in has no environment table')
+  assert.equal(entityA.defaultEnvironmentId, undefined)
+  entityA.sessionIds.push('s-legacy')
+
+  const moved = await host.call('move', { ids: ['s-legacy'], targetWorkspaceId: entityB.id, targetPath: canonicalB })
+  assert.equal(moved.status, 200, JSON.stringify(moved.json))
+  assert.equal(moved.json.targetWorkspaceId, entityB.id)
+  const result = moved.json.results[0]
+  assert.equal(result.ok, true, JSON.stringify(result))
+  assert.equal(result.value.from, canonicalA)
+  assert.equal(result.value.to, canonicalB)
+  assert.equal(result.value.workspaceId, entityB.id)
+  assert.deepEqual(result.value.warnings, undefined)
+  assert.deepEqual(entityA.sessionIds, [])
+  assert.deepEqual(entityB.sessionIds, ['s-legacy'])
+  assert.equal(host.registry.sessionPaths.get('s-legacy'), canonicalB)
+  assert.equal(host.registry.headers.get('s-legacy').cwd, canonicalB)
+  const log = (await host.listLogs()).find(entry => entry.header.id === 's-legacy')
+  assert.equal(log.header.cwd, canonicalB)
+  assert.ok(log.logPath.includes(projectKey(canonicalB)))
+
+  // The legacy path-only request still works and the exact destination is refused.
+  const again = await host.call('move', { ids: ['s-legacy'], targetPath: canonicalB })
+  assert.equal(again.status, 200)
+  assert.equal(again.json.results[0].ok, false)
+  assert.equal(again.json.results[0].error.code, 'already-in-workspace')
+})
+
+test('host move carries nested subagent and side contexts with the root on DSH 0.4', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'dsme-move-contexts-modern-'))
+  const workspaceA = join(root, 'workspace-a')
+  const workspaceB = join(root, 'workspace-b')
+  await mkdir(workspaceA, { recursive: true })
+  await mkdir(workspaceB, { recursive: true })
+  const canonicalA = await realpath(workspaceA)
+  const canonicalB = await realpath(workspaceB)
+  const host = makeModernHost(root, [canonicalA, canonicalB])
+  t.after(async () => { await rm(root, { recursive: true, force: true }) })
+  const [entityA, entityB] = [...host.registry.entities.values()]
+
+  const parent = 'session-00000000-0000-4000-8000-00000000d001'
+  const child = '11111111-1111-4111-8111-111111111d01'
+  const grand = '22222222-2222-4222-8222-222222222d01'
+  const side = '33333333-3333-4333-8333-333333333d01'
+  const fork = 'session-44444444-4444-4444-8444-444444444d01'
+  const other = 'session-55555555-5555-4555-8555-555555555d01'
+  const otherChild = '66666666-6666-4666-8666-666666666d01'
+
+  await writeSession(root, ordinaryHeader(parent, canonicalA, 100), eventLines([plainMessage(1797000000101, '父会话')]))
+  await writeSession(root, contextHeader(child, parent, canonicalA, 110), subagentEvents('一级子任务', 'child body'))
+  await writeSession(root, contextHeader(grand, child, canonicalA, 120, { depth: 2 }), subagentEvents('二级子任务', 'grand body'))
+  await writeSession(root, contextHeader(side, parent, canonicalA, 130, { origin: 'side' }), subagentEvents('侧聊', 'side body'))
+  await writeSession(root, ordinaryHeader(fork, canonicalA, 140, { parentSession: parent }), eventLines([plainMessage(1797000000141, '独立分叉')]))
+  await writeSession(root, ordinaryHeader(other, canonicalA, 150), eventLines([plainMessage(1797000000151, '其他根会话')]))
+  await writeSession(root, contextHeader(otherChild, other, canonicalA, 160), subagentEvents('其他父会话的子任务', 'other child body'))
+  entityA.sessionIds.push(parent, fork, other)
+
+  const moved = await host.call('move', { ids: [parent], targetWorkspaceId: entityB.id, targetPath: canonicalB })
+  assert.equal(moved.status, 200, JSON.stringify(moved.json))
+  assert.equal(moved.json.targetWorkspaceId, entityB.id)
+  const item = moved.json.results[0]
+  assert.equal(item.ok, true, JSON.stringify(item))
+  assert.equal(item.value.moved, true)
+  assert.equal(item.value.to, canonicalB)
+  assert.equal(item.value.workspaceId, entityB.id)
+  assert.equal(item.value.contextsMoved, 3, 'child, grandchild and side context all relocate')
+  assert.deepEqual(item.value.contexts.map(entry => entry.sessionId).sort(), [child, grand, side].sort())
+  for (const entry of item.value.contexts) {
+    assert.equal(entry.moved, true, JSON.stringify(entry))
+    assert.equal(entry.to, canonicalB)
+  }
+  assert.equal(item.value.warnings, undefined)
+  assert.deepEqual([...entityA.sessionIds].sort(), [fork, other].sort(), 'dependent contexts are never workspace members; only the ordinary root and fork stay')
+  assert.deepEqual([...entityB.sessionIds], [parent], 'only the moved root is accounted to the destination workspace')
+
+  const logs = await host.listLogs()
+  const byId = new Map(logs.map(entry => [entry.header.id, entry]))
+  for (const movedId of [parent, child, grand, side]) {
+    const entry = byId.get(movedId)
+    assert.equal(entry.header.cwd, canonicalB, `${movedId} header cwd follows the root`)
+    assert.ok(entry.logPath.includes(projectKey(canonicalB)), `${movedId} log lives in the destination bucket`)
+  }
+  assert.equal(byId.get(child).header.parentSession, parent)
+  assert.equal(byId.get(grand).header.parentSession, child)
+  assert.equal(byId.get(side).header.parentSession, parent)
+  assert.equal(byId.get(child).header.origin, 'subagent')
+  assert.equal(byId.get(grand).header.origin, 'subagent')
+  assert.equal(byId.get(side).header.origin, 'side')
+  assert.equal(host.registry.headers.get(child).cwd, canonicalB, 'the registry header index follows the relocated context')
+  assert.equal(host.registry.headers.get(grand).cwd, canonicalB)
+
+  // Ordinary forks and other trees stay exactly where they were.
+  for (const stayId of [fork, other, otherChild]) {
+    const entry = byId.get(stayId)
+    assert.equal(entry.header.cwd, canonicalA, `${stayId} is not part of the moved tree`)
+    assert.ok(entry.logPath.includes(projectKey(canonicalA)), `${stayId} stays in the source bucket`)
+  }
+  assert.equal(byId.get(fork).header.parentSession, parent, 'an ordinary fork keeps its recorded source id')
+
+  const listed = await host.call('list', {})
+  assert.equal(listed.status, 200)
+  const rows = new Map(listed.json.sessions.map(row => [row.id, row]))
+  assert.equal(rows.get(parent).workspaceId, entityB.id)
+  assert.equal(rows.get(child).workspaceId, entityB.id, 'subagent context is attributed through its moved root')
+  assert.equal(rows.get(grand).workspaceId, entityB.id)
+  assert.equal(rows.get(child).parentSessionId, parent)
+  assert.equal(rows.get(grand).rootSessionId, parent)
+  assert.equal(rows.get(otherChild).workspaceId, entityA.id)
+
+  const again = await host.call('move', { ids: [parent], targetWorkspaceId: entityB.id, targetPath: canonicalB })
+  assert.equal(again.status, 200)
+  assert.equal(again.json.results[0].ok, false)
+  assert.equal(again.json.results[0].error.code, 'already-in-workspace', 'nothing left to relocate is a no-op')
+
+  const sideAlone = await host.call('move', { ids: [side], targetWorkspaceId: entityB.id, targetPath: canonicalB })
+  assert.equal(sideAlone.status, 200)
+  assert.equal(sideAlone.json.results[0].ok, false)
+  assert.equal(sideAlone.json.results[0].error.code, 'subagent-context', 'a side context cannot be moved on its own')
+  assert.deepEqual([...entityB.sessionIds], [parent], 'rejecting a solo side move never adds it to workspace accounting')
+})
+
+test('host move finishes relocating stranded subagent contexts when the root already sits in the destination', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'dsme-move-contexts-heal-'))
+  const workspaceA = join(root, 'workspace-a')
+  const workspaceB = join(root, 'workspace-b')
+  await mkdir(workspaceA, { recursive: true })
+  await mkdir(workspaceB, { recursive: true })
+  const canonicalA = await realpath(workspaceA)
+  const canonicalB = await realpath(workspaceB)
+  const host = makeModernHost(root, [canonicalA, canonicalB])
+  t.after(async () => { await rm(root, { recursive: true, force: true }) })
+  const [, entityB] = [...host.registry.entities.values()]
+
+  const parent = 'session-00000000-0000-4000-8000-00000000d101'
+  const stranded = '11111111-1111-4111-8111-111111111d11'
+  const settled = '22222222-2222-4222-8222-222222222d11'
+  // Reproduces the state left by an older version: the root and one context
+  // already live in B, while another context is still stranded in A.
+  await writeSession(root, ordinaryHeader(parent, canonicalB, 100), eventLines([plainMessage(1797000000101, '已移动的父会话')]))
+  await writeSession(root, contextHeader(stranded, parent, canonicalA, 110), subagentEvents('遗留在旧桶的子任务', 'stranded body'))
+  await writeSession(root, contextHeader(settled, parent, canonicalB, 120), subagentEvents('已在目标桶的子任务', 'settled body'))
+  entityB.sessionIds.push(parent)
+  const rootLogBefore = (await host.listLogs()).find(entry => entry.header.id === parent).logPath
+
+  const repaired = await host.call('move', { ids: [parent], targetWorkspaceId: entityB.id, targetPath: canonicalB })
+  assert.equal(repaired.status, 200, JSON.stringify(repaired.json))
+  const item = repaired.json.results[0]
+  assert.equal(item.ok, true, JSON.stringify(item))
+  assert.equal(item.value.moved, false, 'the root log itself was already in place')
+  assert.equal(item.value.workspaceId, entityB.id)
+  assert.equal(item.value.contextsMoved, 1)
+  const entries = new Map(item.value.contexts.map(entry => [entry.sessionId, entry]))
+  assert.equal(entries.get(stranded).moved, true)
+  assert.equal(entries.get(settled).moved, false)
+  assert.equal(item.value.warnings, undefined)
+  assert.deepEqual([...entityB.sessionIds], [parent], 'healing contexts does not double-account the root')
+  assert.equal((await host.listLogs()).find(entry => entry.header.id === parent).logPath, rootLogBefore, 'the root log stays untouched')
+
+  const logs = new Map((await host.listLogs()).map(entry => [entry.header.id, entry]))
+  assert.equal(logs.get(stranded).header.cwd, canonicalB)
+  assert.ok(logs.get(stranded).logPath.includes(projectKey(canonicalB)))
+  assert.equal(logs.get(stranded).header.parentSession, parent)
+  assert.equal(logs.get(settled).header.cwd, canonicalB)
+  assert.equal(host.registry.headers.get(stranded).cwd, canonicalB)
+  assert.equal(host.registry.headers.get(settled), undefined, 'an unchanged context is not rewritten unnecessarily')
+
+  const again = await host.call('move', { ids: [parent], targetWorkspaceId: entityB.id, targetPath: canonicalB })
+  assert.equal(again.status, 200)
+  assert.equal(again.json.results[0].ok, false)
+  assert.equal(again.json.results[0].error.code, 'already-in-workspace')
+})
+
+test('host move refuses while a dependent subagent is running and leaves the whole tree in place', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'dsme-move-contexts-running-'))
+  const workspaceA = join(root, 'workspace-a')
+  const workspaceB = join(root, 'workspace-b')
+  await mkdir(workspaceA, { recursive: true })
+  await mkdir(workspaceB, { recursive: true })
+  const canonicalA = await realpath(workspaceA)
+  const canonicalB = await realpath(workspaceB)
+  const host = makeModernHost(root, [canonicalA, canonicalB])
+  t.after(async () => { await rm(root, { recursive: true, force: true }) })
+  const [entityA, entityB] = [...host.registry.entities.values()]
+
+  const parent = 'session-00000000-0000-4000-8000-00000000d201'
+  const child = '11111111-1111-4111-8111-111111111d21'
+  await writeSession(root, ordinaryHeader(parent, canonicalA, 100), eventLines([plainMessage(1797000000101, '父会话')]))
+  await writeSession(root, contextHeader(child, parent, canonicalA, 110), subagentEvents('仍在运行的子任务', 'child body'))
+  entityA.sessionIds.push(parent)
+
+  // If the durable listing is unavailable we must not silently move only the
+  // root and leave its contexts behind.
+  const originalList = host.services.sessionPersistence.list
+  host.services.sessionPersistence.list = async function () { throw new Error('session index unavailable') }
+  const beforeListing = (await host.listLogs()).map(entry => [entry.header.id, entry.header.cwd, entry.logPath]).sort()
+  const unlisted = await host.call('move', { ids: [parent], targetWorkspaceId: entityB.id, targetPath: canonicalB })
+  assert.equal(unlisted.status, 200, JSON.stringify(unlisted.json))
+  assert.equal(unlisted.json.results[0].ok, false)
+  assert.equal(unlisted.json.results[0].error.code, 'context-move-failed')
+  assert.deepEqual((await host.listLogs()).map(entry => [entry.header.id, entry.header.cwd, entry.logPath]).sort(), beforeListing,
+    'an unavailable context listing aborts before touching any file')
+  assert.deepEqual([...entityA.sessionIds], [parent])
+  assert.deepEqual([...entityB.sessionIds], [])
+  host.services.sessionPersistence.list = originalList
+
+  host.running.add(child)
+
+  const before = (await host.listLogs()).map(entry => [entry.header.id, entry.header.cwd, projectKey(entry.header.cwd), entry.logPath]).sort()
+  const blocked = await host.call('move', { ids: [parent], targetWorkspaceId: entityB.id, targetPath: canonicalB })
+  assert.equal(blocked.status, 200, JSON.stringify(blocked.json))
+  const item = blocked.json.results[0]
+  assert.equal(item.ok, false)
+  assert.equal(item.error.code, 'session-running')
+  assert.match(item.error.message, new RegExp(child))
+  assert.deepEqual((await host.listLogs()).map(entry => [entry.header.id, entry.header.cwd, projectKey(entry.header.cwd), entry.logPath]).sort(), before,
+    'preflight refusal leaves both the root and the running context untouched')
+  assert.deepEqual([...entityA.sessionIds], [parent])
+  assert.deepEqual([...entityB.sessionIds], [])
+  assert.equal(host.registry.headers.get(parent), undefined, 'the root header index is not updated before preflight succeeds')
+
+  host.running.delete(child)
+  const moved = await host.call('move', { ids: [parent], targetWorkspaceId: entityB.id, targetPath: canonicalB })
+  assert.equal(moved.status, 200, JSON.stringify(moved.json))
+  const done = moved.json.results[0]
+  assert.equal(done.ok, true, JSON.stringify(done))
+  assert.equal(done.value.contextsMoved, 1)
+  assert.deepEqual([...entityA.sessionIds], [])
+  assert.deepEqual([...entityB.sessionIds], [parent])
+  const logs = new Map((await host.listLogs()).map(entry => [entry.header.id, entry]))
+  for (const id of [parent, child]) {
+    assert.equal(logs.get(id).header.cwd, canonicalB)
+    assert.ok(logs.get(id).logPath.includes(projectKey(canonicalB)))
+  }
+})
+
+test('host move cascades subagent contexts on DSH 0.3 single-directory workspaces', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'dsme-move-contexts-legacy-'))
+  const workspaceA = join(root, 'workspace-a')
+  const workspaceB = join(root, 'workspace-b')
+  await mkdir(workspaceA, { recursive: true })
+  await mkdir(workspaceB, { recursive: true })
+  const canonicalA = await realpath(workspaceA)
+  const canonicalB = await realpath(workspaceB)
+  const host = makeHost(root, [canonicalA, canonicalB])
+  t.after(async () => { await rm(root, { recursive: true, force: true }) })
+  const entityA = host.registry.get(canonicalA)
+  const entityB = host.registry.get(canonicalB)
+
+  const parent = 'session-00000000-0000-4000-8000-00000000d301'
+  const child = '11111111-1111-4111-8111-111111111d31'
+  const grand = '22222222-2222-4222-8222-222222222d31'
+  await writeSession(root, ordinaryHeader(parent, canonicalA, 100), eventLines([plainMessage(1797000000101, '旧版父会话')]))
+  await writeSession(root, contextHeader(child, parent, canonicalA, 110), subagentEvents('旧版子任务', 'child body'))
+  await writeSession(root, contextHeader(grand, child, canonicalA, 120, { depth: 2 }), subagentEvents('旧版孙任务', 'grand body'))
+  entityA.sessionIds.push(parent)
+
+  const moved = await host.call('move', { ids: [parent], targetWorkspaceId: entityB.id, targetPath: canonicalB })
+  assert.equal(moved.status, 200, JSON.stringify(moved.json))
+  assert.equal(moved.json.targetWorkspaceId, entityB.id)
+  const item = moved.json.results[0]
+  assert.equal(item.ok, true, JSON.stringify(item))
+  assert.equal(item.value.moved, true)
+  assert.equal(item.value.workspaceId, entityB.id)
+  assert.equal(item.value.contextsMoved, 2)
+  assert.deepEqual(item.value.contexts.map(entry => entry.sessionId).sort(), [child, grand].sort())
+  assert.equal(item.value.warnings, undefined)
+  assert.deepEqual([...entityA.sessionIds], [])
+  assert.deepEqual([...entityB.sessionIds], [parent], 'legacy workspace accounts only the root, never its subagent contexts')
+
+  const logs = new Map((await host.listLogs()).map(entry => [entry.header.id, entry]))
+  for (const id of [parent, child, grand]) {
+    assert.equal(logs.get(id).header.cwd, canonicalB)
+    assert.ok(logs.get(id).logPath.includes(projectKey(canonicalB)))
+  }
+  assert.equal(logs.get(child).header.parentSession, parent)
+  assert.equal(logs.get(grand).header.parentSession, child)
+  assert.equal(host.registry.headers.get(parent).cwd, canonicalB)
+  assert.equal(host.registry.headers.get(child).cwd, canonicalB)
+  assert.equal(host.registry.headers.get(grand).cwd, canonicalB)
+  assert.equal(host.registry.sessionPaths.get(parent), canonicalB)
+  assert.equal(host.registry.sessionPaths.get(child), canonicalB, 'legacy path index follows the context too')
+  assert.equal(host.registry.sessionPaths.get(grand), canonicalB)
+
+  const listed = await host.call('list', {})
+  assert.equal(listed.status, 200)
+  const rows = new Map(listed.json.sessions.map(row => [row.id, row]))
+  assert.equal(rows.get(parent).workspaceId, entityB.id)
+  assert.equal(rows.get(child).workspaceId, entityB.id)
+  assert.equal(rows.get(grand).workspaceId, entityB.id)
+  assert.equal(rows.get(grand).rootSessionId, parent)
+
+  const again = await host.call('move', { ids: [parent], targetWorkspaceId: entityB.id, targetPath: canonicalB })
+  assert.equal(again.status, 200)
+  assert.equal(again.json.results[0].ok, false)
+  assert.equal(again.json.results[0].error.code, 'already-in-workspace')
 })
