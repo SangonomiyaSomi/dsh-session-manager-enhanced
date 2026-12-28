@@ -67,6 +67,57 @@ async function writeRegistry(ctx, ids, archived = [], pinned = []) {
   }, null, 2))
 }
 
+async function writeModernRegistry(ctx, workspaces, archived = [], pinned = []) {
+  const workspaceTable = {}
+  const environmentTable = {}
+  for (const workspace of workspaces) {
+    const environmentId = 'env-' + workspace.id
+    workspaceTable[workspace.id] = {
+      title: workspace.title,
+      defaultEnvironmentId: environmentId,
+      sessionIds: [...(workspace.sessionIds || [])],
+      createdAt: '2026-01-01T00:00:00.000Z',
+      updatedAt: '2026-01-01T00:00:00.000Z',
+    }
+    environmentTable[environmentId] = {
+      resources: (workspace.directories || [ctx.workspace]).map(path => ({ kind: 'dir', path })),
+      createdAt: '2026-01-01T00:00:00.000Z',
+      updatedAt: '2026-01-01T00:00:00.000Z',
+    }
+  }
+  await mkdir(join(ctx.home, 'storages'), { recursive: true })
+  await writeFile(join(ctx.home, 'storages', 'workspace.json'), JSON.stringify({
+    unit: { name: 'workspace', version: 3 },
+    global: { archivedSessionIds: archived, pinnedSessionIds: pinned },
+    tables: { workspaces: workspaceTable, environments: environmentTable },
+  }, null, 2))
+}
+
+async function writeModernRoot(ctx, id, body) {
+  const dir = join(ctx.sessions, projectKey(ctx.workspace), encodeSegment(id))
+  await mkdir(dir, { recursive: true })
+  const header = { type: 'session', version: 4, id, cwd: ctx.workspace, createdAt: '2026-01-01T00:00:00.000Z', isSeeded: false, delegationDepth: 0 }
+  const titleEvent = { type: 'session/title', seq: 2, time: 1797000000000, data: { title: String(body || id).trim(), messageSeqs: [], source: { kind: 'user' } } }
+  const text = JSON.stringify(header) + '\n' + JSON.stringify({ type: 'message', text: body }) + '\n' + JSON.stringify(titleEvent) + '\n'
+  await writeFile(join(dir, 'session.jsonl.zstd'), encodeLog(text, true))
+  return dir
+}
+
+async function writeModernSubagent(ctx, id, parentId) {
+  const dir = join(ctx.sessions, projectKey(ctx.workspace), encodeSegment(id))
+  await mkdir(dir, { recursive: true })
+  const lines = [
+    JSON.stringify({
+      type: 'session', version: 4, id, cwd: ctx.workspace, createdAt: '2026-01-02T00:00:00.000Z',
+      isSeeded: false, delegationDepth: 1, origin: 'subagent', parentSession: parentId, agentPreset: 'standard',
+    }),
+    JSON.stringify({ type: 'subagent/descriptor', seq: 0, time: 1797000000000, data: { version: 3, mode: 'continuable', provider: 'stub-subagent', label: '同步子智能体' } }),
+    JSON.stringify({ type: 'user/message', seq: 1, time: 1797000000001, data: { text: 'child work' } }),
+  ]
+  await writeFile(join(dir, 'session.jsonl.zstd'), encodeLog(lines.join('\n') + '\n', true))
+  return dir
+}
+
 function header(id, cwd) {
   return { version: 1, id, cwd, createdAt: '2026-01-01T00:00:00.000Z', isSeeded: false }
 }
@@ -256,6 +307,239 @@ test('scan and package keep the header frame and workspace grouping', async () =
   assert.ok(entries.some(entry => entry.name === 'session/manifest.json'))
   const raw = await readFile(join(dir, 'session.jsonl.zstd'))
   assert.equal(decodeLog(raw, true).split('\n').length, 4)
+})
+
+test('backup keeps DSH 0.4 workspace identity when several workspaces share one directory', async () => {
+  const ctx = await setup()
+  const extra = join(ctx.root, 'extra-directory')
+  await mkdir(extra, { recursive: true })
+  const vibeRoot = 'session-vibe-root'
+  const dshRoot = 'session-dsh-root'
+  const vibeChild = 'child-vibe-0001'
+  await writeModernRoot(ctx, vibeRoot, 'vibe root')
+  await writeModernRoot(ctx, dshRoot, 'dsh root')
+  await writeModernSubagent(ctx, vibeChild, vibeRoot)
+  await writeModernRegistry(ctx, [
+    { id: 'ws-vibe', title: 'Vibe Coding', directories: [ctx.workspace], sessionIds: [vibeRoot] },
+    { id: 'ws-dsh', title: 'DeepSeek Harness', directories: [ctx.workspace, extra], sessionIds: [dshRoot] },
+  ])
+
+  const scan = await scanLocalSessions(options(ctx))
+  const scanned = new Map(scan.sessions.map(session => [session.id, session]))
+  assert.equal(scanned.get(vibeRoot).workspaceId, 'ws-vibe')
+  assert.equal(scanned.get(vibeRoot).workspaceTitle, 'Vibe Coding')
+  assert.equal(scanned.get(vibeRoot).workspaceModel.workspaceId, 'ws-vibe')
+  assert.equal(scanned.get(dshRoot).workspaceId, 'ws-dsh')
+  assert.equal(scanned.get(dshRoot).workspaceTitle, 'DeepSeek Harness')
+  assert.equal(scanned.get(dshRoot).workspaceModel.workspaceId, 'ws-dsh')
+  assert.equal(scanned.get(vibeChild).workspaceId, 'ws-vibe')
+  assert.equal(scanned.get(vibeChild).workspaceTitle, 'Vibe Coding')
+  assert.equal(scanned.get(vibeRoot).workspaceKey, scanned.get(dshRoot).workspaceKey, 'the path-based key is intentionally shared')
+
+  const backup = await runBackup(ctx.config, options(ctx))
+  assert.equal(backup.ok, true, JSON.stringify(backup.errors))
+  const index = await readIndex(ctx.repo)
+  assert.equal(index.sessions[vibeRoot].workspaceId, 'ws-vibe')
+  assert.equal(index.sessions[vibeChild].workspaceId, 'ws-vibe')
+  assert.equal(index.sessions[dshRoot].workspaceId, 'ws-dsh')
+  assert.equal(index.sessions[vibeRoot].workspaceTitle, 'Vibe Coding')
+  assert.equal(index.sessions[dshRoot].workspaceTitle, 'DeepSeek Harness')
+  assert.equal(index.sessions[vibeRoot].workspaceKey, index.sessions[dshRoot].workspaceKey)
+
+  const archiveWorkspace = async id => {
+    const entry = index.sessions[id]
+    const entries = readArchive(await readFile(join(ctx.repo, ...entry.archivePath.split('/'))))
+    const manifest = JSON.parse(entries.find(item => item.name === 'session/manifest.json').data.toString('utf8'))
+    return manifest.workspace
+  }
+  const vibeModel = await archiveWorkspace(vibeRoot)
+  const dshModel = await archiveWorkspace(dshRoot)
+  const childModel = await archiveWorkspace(vibeChild)
+  assert.equal(vibeModel.workspaceId, 'ws-vibe')
+  assert.equal(dshModel.workspaceId, 'ws-dsh')
+  assert.equal(childModel.workspaceId, 'ws-vibe')
+  assert.equal(childModel.title, 'Vibe Coding')
+  assert.deepEqual(vibeModel.directories, [ctx.workspace])
+  assert.deepEqual(dshModel.directories, [ctx.workspace, extra])
+  assert.deepEqual(vibeModel.environments, [{ id: 'env-ws-vibe', resources: [{ kind: 'dir', path: ctx.workspace }] }])
+  assert.deepEqual(dshModel.environments, [{ id: 'env-ws-dsh', resources: [{ kind: 'dir', path: ctx.workspace }, { kind: 'dir', path: extra }] }])
+  assert.equal(childModel.environments.length, 1, 'subagent archives inherit only their own workspace model')
+
+  // Both workspace manifests survive. One keeps the historical path-hash
+  // directory; the other gets a stable suffix instead of overwriting it.
+  const directories = (await readdir(join(ctx.repo, 'workspaces'), { withFileTypes: true })).filter(entry => entry.isDirectory())
+  assert.equal(directories.length, 2)
+  const manifestRows = []
+  for (const directory of directories) {
+    const manifest = JSON.parse(await readFile(join(ctx.repo, 'workspaces', directory.name, 'workspace.json'), 'utf8'))
+    manifestRows.push({ directory: directory.name, manifest })
+  }
+  const sharedKey = workspaceKey(ctx.workspace)
+  const vibeRow = manifestRows.find(row => row.manifest.workspaceId === 'ws-vibe')
+  const dshRow = manifestRows.find(row => row.manifest.workspaceId === 'ws-dsh')
+  assert.ok(vibeRow && dshRow, 'both shared-directory workspaces have their own manifest')
+  assert.ok(manifestRows.some(row => row.directory === sharedKey), 'one manifest keeps the legacy directory name')
+  assert.ok(manifestRows.some(row => row.directory.startsWith(sharedKey + '-')), 'the colliding manifest gets a stable suffix')
+  assert.equal(vibeRow.manifest.title, 'Vibe Coding')
+  assert.deepEqual(vibeRow.manifest.sessions, [vibeRoot])
+  assert.deepEqual(vibeRow.manifest.subagentSessions, [vibeChild])
+  assert.equal(dshRow.manifest.title, 'DeepSeek Harness')
+  assert.deepEqual(dshRow.manifest.sessions, [dshRoot])
+  assert.equal(dshRow.manifest.workspaceKey, sharedKey)
+  assert.deepEqual(vibeRow.manifest.directories, [ctx.workspace])
+  assert.deepEqual(vibeRow.manifest.environments, [{ id: 'env-ws-vibe', resources: [{ kind: 'dir', path: ctx.workspace }] }])
+  assert.deepEqual(dshRow.manifest.directories, [ctx.workspace, extra])
+  assert.deepEqual(dshRow.manifest.environments, [{ id: 'env-ws-dsh', resources: [{ kind: 'dir', path: ctx.workspace }, { kind: 'dir', path: extra }] }])
+
+  const unchanged = await runBackup(ctx.config, options(ctx))
+  assert.equal(unchanged.ok, true, JSON.stringify(unchanged.errors))
+  assert.equal(unchanged.counts.unchanged, 3)
+  assert.equal(unchanged.committed, false)
+
+  // Repositories written by older versions can contain polluted/stale
+  // manifests even when every session archive is unchanged. A backup repairs
+  // them without repacking logs and removes stale plugin-owned manifest dirs.
+  const sharedManifestFile = join(ctx.repo, 'workspaces', vibeRow.directory, 'workspace.json')
+  const polluted = JSON.parse(await readFile(sharedManifestFile, 'utf8'))
+  polluted.workspaceId = 'ws-dsh'
+  polluted.directories = [ctx.workspace, extra]
+  polluted.defaultEnvironmentId = 'env-other-workspace'
+  polluted.environments = [{ id: 'env-other-workspace', resources: [{ kind: 'dir', path: ctx.workspace }, { kind: 'dir', path: extra }] }]
+  await writeFile(sharedManifestFile, JSON.stringify(polluted, null, 2) + '\n')
+  const staleDir = join(ctx.repo, 'workspaces', 'stale-old-manifest')
+  await mkdir(staleDir, { recursive: true })
+  await writeFile(join(staleDir, 'workspace.json'), JSON.stringify({ schema: 1, workspaceKey: 'stale-old-manifest', path: ctx.workspace, sessions: [] }, null, 2) + '\n')
+  const repaired = await runBackup(ctx.config, options(ctx))
+  assert.equal(repaired.ok, true, JSON.stringify(repaired.errors))
+  assert.equal(repaired.counts.unchanged, 3)
+  assert.equal(existsSync(staleDir), false, 'obsolete plugin-owned manifests are pruned')
+  const cleaned = JSON.parse(await readFile(sharedManifestFile, 'utf8'))
+  assert.equal(cleaned.workspaceId, 'ws-vibe')
+  assert.deepEqual(cleaned.directories, [ctx.workspace])
+  assert.deepEqual(cleaned.environments, [{ id: 'env-ws-vibe', resources: [{ kind: 'dir', path: ctx.workspace }] }])
+})
+
+test('restore resolves the recorded workspace title and id for shared directories, including old indexes', async () => {
+  const ctx = await setup()
+  const extra = join(ctx.root, 'extra-directory')
+  await mkdir(extra, { recursive: true })
+  const vibeRoot = 'session-vibe-root'
+  const dshRoot = 'session-dsh-root'
+  const vibeChild = 'child-vibe-0002'
+  await writeModernRoot(ctx, vibeRoot, 'vibe source')
+  await writeModernRoot(ctx, dshRoot, 'dsh source')
+  await writeModernSubagent(ctx, vibeChild, vibeRoot)
+  await writeModernRegistry(ctx, [
+    { id: 'ws-vibe-a', title: 'Vibe Coding', directories: [ctx.workspace], sessionIds: [vibeRoot] },
+    { id: 'ws-dsh-a', title: 'DeepSeek Harness', directories: [ctx.workspace, extra], sessionIds: [dshRoot] },
+  ])
+  const backup = await runBackup(ctx.config, options(ctx))
+  assert.equal(backup.ok, true, JSON.stringify(backup.errors))
+
+  // Simulate the legacy workspace manifest written before models were scoped
+  // to one workspace: Vibe's manifest carries DeepSeek Harness's id and a
+  // polluted environment listing an existing extra directory. The per-session
+  // archive still records Vibe's own id and directories, which must win.
+  const sharedKey = workspaceKey(ctx.workspace)
+  let pollutedManifestFile = null
+  for (const directory of await readdir(join(ctx.repo, 'workspaces'), { withFileTypes: true })) {
+    if (!directory.isDirectory()) continue
+    const file = join(ctx.repo, 'workspaces', directory.name, 'workspace.json')
+    const candidate = JSON.parse(await readFile(file, 'utf8'))
+    if (candidate.workspaceId === 'ws-vibe-a') { pollutedManifestFile = file; break }
+  }
+  assert.ok(pollutedManifestFile)
+  const pollutedManifest = JSON.parse(await readFile(pollutedManifestFile, 'utf8'))
+  pollutedManifest.workspaceId = 'ws-dsh-a'
+  pollutedManifest.directories = [ctx.workspace, extra]
+  pollutedManifest.defaultEnvironmentId = 'env-ws-dsh-a'
+  pollutedManifest.environments = [{ id: 'env-ws-dsh-a', resources: [{ kind: 'dir', path: ctx.workspace }, { kind: 'dir', path: extra }] }]
+  await writeFile(pollutedManifestFile, JSON.stringify(pollutedManifest, null, 2) + '\n')
+
+  // Simulate an older repository: the index predates workspaceId. The
+  // per-session archive still carries workspace identity in its manifest.
+  const indexPath = indexFile(ctx.repo, 'git')
+  const oldIndex = JSON.parse(await readFile(indexPath, 'utf8'))
+  for (const entry of Object.values(oldIndex.sessions)) delete entry.workspaceId
+  await writeFile(indexPath, JSON.stringify(oldIndex, null, 2) + '\n')
+  // Older repositories may also retain a manifest for an earlier directory of
+  // the same workspace id. That historical manifest must not be dropped or
+  // shadow the current one just because both carry the same workspaceId.
+  await mkdir(join(ctx.repo, 'workspaces', 'legacy-vibe-key'), { recursive: true })
+  await writeFile(join(ctx.repo, 'workspaces', 'legacy-vibe-key', 'workspace.json'), JSON.stringify({
+    schema: 1, formatVersion: 2, workspaceKey: 'legacy-vibe-key', workspaceId: 'ws-vibe-a',
+    title: 'Vibe Coding', path: ctx.workspace, sessions: [], subagentSessions: [],
+  }, null, 2) + '\n')
+
+  // Machine B has the same directories and titles but independently created
+  // workspace ids. Its workspace order would make a path-only lookup attach
+  // everything to the first workspace.
+  const bHome = join(ctx.root, 'B-home')
+  const bSessions = join(bHome, 'sessions')
+  await mkdir(bSessions, { recursive: true })
+  const bEnv = { ...process.env, DSH_HOME: bHome }
+  const bCtx = { home: bHome, sessions: bSessions, workspace: ctx.workspace, env: bEnv }
+  await writeModernRegistry(bCtx, [
+    { id: 'ws-vibe-b', title: 'Vibe Coding', directories: [ctx.workspace], sessionIds: [] },
+    { id: 'ws-dsh-b', title: 'DeepSeek Harness', directories: [ctx.workspace, extra], sessionIds: [] },
+  ])
+  const calls = []
+  async function importOnB(buffer, target, hint) {
+    const entries = readArchive(buffer)
+    const manifest = JSON.parse(entries.find(entry => entry.name === 'session/manifest.json').data.toString('utf8'))
+    const logEntry = entries.find(entry => entry.name === 'session/' + manifest.logName)
+    const compressed = manifest.logName.endsWith('.zstd')
+    const plain = decodeLog(logEntry.data, compressed)
+    const newline = plain.indexOf('\n')
+    const header = JSON.parse(plain.slice(0, newline))
+    calls.push({ id: header.id, target, hint })
+    const registryPath = join(bHome, 'storages', 'workspace.json')
+    const registry = JSON.parse(await readFile(registryPath, 'utf8'))
+    let entity
+    if (hint && hint.workspaceId) entity = Object.values(registry.tables.workspaces).find(item => item.id === hint.workspaceId)
+    if (!entity && hint && hint.workspaceTitle) entity = Object.values(registry.tables.workspaces).find(item => item.title === hint.workspaceTitle)
+    assert.ok(entity, 'the importer can identify a workspace for ' + header.id + ' from ' + JSON.stringify(hint))
+    if (manifest.subagent !== true && !entity.sessionIds.includes(header.id)) entity.sessionIds.push(header.id)
+    await writeFile(registryPath, JSON.stringify(registry, null, 2))
+    const dir = join(bSessions, projectKey(target), encodeSegment(header.id))
+    await mkdir(dir, { recursive: true })
+    const nextHeader = { ...header, cwd: target }
+    await writeFile(join(dir, manifest.logName), encodeLog(JSON.stringify(nextHeader) + plain.slice(newline), compressed))
+    return {
+      ok: true,
+      sessions: [{
+        sessionId: header.id, cwd: target, logName: manifest.logName, archived: manifest.archived === true,
+        subagent: manifest.subagent === true, parentSessionId: header.parentSession || null, delegationDepth: header.delegationDepth || 0,
+      }],
+      drafts: [],
+    }
+  }
+  let suppliedManifests = null
+  const restored = await runRestore(ctx.config, {
+    sessionsRoot: bSessions, dshHome: bHome, env: bEnv, importSession: importOnB,
+    prepareRestoreWorkspaces: async workspaces => { suppliedManifests = workspaces; return { applied: true, created: [] } },
+  })
+  assert.equal(restored.ok, true, JSON.stringify(restored.failed))
+  const vibeManifests = (suppliedManifests || []).filter(item => item.workspaceId === 'ws-vibe-a')
+  assert.deepEqual(vibeManifests.map(item => item.workspaceKey).sort(), ['legacy-vibe-key', workspaceKey(ctx.workspace)].sort())
+  assert.ok((suppliedManifests || []).some(item => item.workspaceId === 'ws-dsh-a'), 'the other workspace sharing the directory is still present')
+  const currentVibe = vibeManifests.find(item => item.workspaceKey === sharedKey)
+  assert.deepEqual(currentVibe.directories, [ctx.workspace], 'only Vibe directories survive legacy model pollution')
+  assert.deepEqual(currentVibe.environments, [{ id: 'env-ws-vibe-a', resources: [{ kind: 'dir', path: ctx.workspace }] }])
+  assert.equal(currentVibe.defaultEnvironmentId, 'env-ws-vibe-a')
+  assert.notEqual(currentVibe.workspaceId, 'ws-dsh-a')
+  assert.equal(restored.counts.imported, 3)
+  const byId = new Map(calls.map(call => [call.id, call]))
+  assert.deepEqual(byId.get(vibeRoot).hint, { workspaceId: 'ws-vibe-a', workspaceTitle: 'Vibe Coding' })
+  assert.deepEqual(byId.get(vibeChild).hint, { workspaceId: 'ws-vibe-a', workspaceTitle: 'Vibe Coding' })
+  assert.deepEqual(byId.get(dshRoot).hint, { workspaceId: 'ws-dsh-a', workspaceTitle: 'DeepSeek Harness' })
+
+  const registryB = JSON.parse(await readFile(join(bHome, 'storages', 'workspace.json'), 'utf8'))
+  assert.deepEqual(registryB.tables.workspaces['ws-vibe-b'].sessionIds, [vibeRoot])
+  assert.deepEqual(registryB.tables.workspaces['ws-dsh-b'].sessionIds, [dshRoot])
+  assert.equal(Object.values(registryB.tables.workspaces).some(item => item.sessionIds.includes(vibeChild)), false, 'subagent contexts never enter workspace accounting')
+  const vibeLog = decodeLog(await readFile(join(bSessions, projectKey(ctx.workspace), encodeSegment(vibeRoot), 'session.jsonl.zstd')), true)
+  assert.equal(JSON.parse(vibeLog.slice(0, vibeLog.indexOf('\n'))).cwd, ctx.workspace)
 })
 
 test('connection test reaches a local bare remote', async () => {

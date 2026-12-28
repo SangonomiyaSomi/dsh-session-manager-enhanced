@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { existsSync } from 'node:fs'
 import { mkdtemp, mkdir, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises'
 import { basename, dirname, join } from 'node:path'
 import { tmpdir } from 'node:os'
@@ -13,6 +14,7 @@ import {
   projectKey,
   sessionLogName,
 } from '../lib/host.js'
+import { writeArchive } from '../lib/archive.js'
 import { workspaceKey } from '../lib/preferences.js'
 import { preferencesFile, readPendingPreferences, readPreferences, readPreferencesMirror } from '../lib/sync.js'
 
@@ -210,16 +212,49 @@ function makeHost(root, workspacePaths) {
 function makeModernHost(root, workspacePaths) {
   const host = makeHost(root, workspacePaths)
   const resources = new Map()
+  const normalize = value => {
+    const text = String(value || '').replace(/[\\/]+$/, '')
+    return process.platform === 'win32' ? text.toLowerCase() : text
+  }
+  const baseCreate = host.registry.create.bind(host.registry)
   for (const entity of host.registry.entities.values()) {
     const environmentId = 'env-' + entity.id
     entity.defaultEnvironmentId = environmentId
     entity.accounts = function (id) { return this.sessionIds.includes(id) }
+    entity.setTitle = async function (title) { this.title = title }
     resources.set(environmentId, [{ kind: 'dir', path: entity.path }])
   }
   host.registry.environments = {
     get(id) { return resources.has(id) ? { id, resources: resources.get(id) } : undefined },
     mainDirectory(id) { const list = resources.get(id); return list && list[0] ? list[0].path : undefined },
     async setResources(id, value) { resources.set(id, value) },
+  }
+  // Match the real DSH 0.4 registry: create returns the first workspace whose
+  // MAIN directory already equals the requested canonical directory, ignoring
+  // the new title. Extra directories may be shared with other workspaces.
+  host.registry.create = async function (path, title) {
+    let canonical
+    try { canonical = await realpath(path) } catch { canonical = path }
+    for (const existing of host.registry.entities.values()) {
+      const list = resources.get(existing.defaultEnvironmentId)
+      const main = list && list[0] ? list[0].path : existing.path
+      if (normalize(main) === normalize(canonical)) return existing
+    }
+    const entity = await baseCreate(canonical)
+    if (typeof title === 'string' && title.length > 0) entity.title = title
+    const environmentId = 'env-' + entity.id
+    entity.defaultEnvironmentId = environmentId
+    entity.accounts = function (id) { return this.sessionIds.includes(id) }
+    entity.setTitle = async function (value) { this.title = value }
+    resources.set(environmentId, [{ kind: 'dir', path: canonical }])
+    return entity
+  }
+  host.registry.delete = async function (id) {
+    const entity = host.registry.entities.get(id)
+    if (!entity) return false
+    host.registry.entities.delete(id)
+    if (entity.defaultEnvironmentId) resources.delete(entity.defaultEnvironmentId)
+    return true
   }
   return host
 }
@@ -2004,6 +2039,215 @@ test('host move accepts a workspace id on DSH 0.3 single-directory workspaces', 
   assert.equal(again.status, 200)
   assert.equal(again.json.results[0].ok, false)
   assert.equal(again.json.results[0].error.code, 'already-in-workspace')
+})
+
+test('host restore import resolves a recorded workspace identity when several workspaces share its directory', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'dsme-restore-shared-'))
+  const shared = join(root, 'shared')
+  const other = join(root, 'other')
+  await mkdir(shared, { recursive: true })
+  await mkdir(other, { recursive: true })
+  const canonicalShared = await realpath(shared)
+  const canonicalOther = await realpath(other)
+  const host = makeModernHost(root, [canonicalShared, canonicalOther])
+  t.after(async () => { await rm(root, { recursive: true, force: true }) })
+  const entities = [...host.registry.entities.values()]
+  const dsh = entities[0]
+  const vibe = entities[1]
+  dsh.title = 'DeepSeek Harness'
+  vibe.title = 'Vibe Coding'
+  for (const entity of entities) {
+    await host.registry.environments.setResources(entity.defaultEnvironmentId, [{ kind: 'dir', path: canonicalShared }])
+    entity.setTitle = async function (title) { this.title = title }
+  }
+  const baseCreate = host.registry.create.bind(host.registry)
+  host.registry.create = async function (path) {
+    const entity = await baseCreate(path)
+    entity.setTitle = async function (title) { this.title = title }
+    return entity
+  }
+  assert.equal(dsh.sessionIds.length, 0)
+  assert.equal(vibe.sessionIds.length, 0)
+
+  const packageFor = id => {
+    const header = { type: 'session', version: 4, id, cwd: canonicalShared, createdAt: 1, isSeeded: false, delegationDepth: 0 }
+    const text = JSON.stringify(header) + '\n' + JSON.stringify({ type: 'event', seq: 1, time: 2, data: {} }) + '\n'
+    const manifest = {
+      schema: 1, kind: 'dsh-session-export', formatVersion: 2, sessionId: id, title: 'Restored ' + id,
+      version: 4, createdAt: 1, cwd: canonicalShared, parentSession: null, origin: null, isSeeded: false,
+      delegationDepth: 0, archived: false, logName: LOG_NAME, attachments: [], missingAttachments: [], draftName: null,
+      workspace: {
+        workspaceId: 'ws-source-machine-vibe', title: 'Vibe Coding', path: canonicalShared,
+        directories: [canonicalShared],
+      },
+    }
+    return writeArchive('zip', [
+      { name: 'session/' + LOG_NAME, data: encodeLog(text, true) },
+      { name: 'session/manifest.json', data: Buffer.from(JSON.stringify(manifest), 'utf8') },
+    ])
+  }
+
+  // The first workspace in registry order is DeepSeek Harness, and the source
+  // machine's workspace id does not exist here. Title selects Vibe Coding.
+  const byTitle = await __hostTestInternals.importArchive(host.ctx, packageFor('session-restore-vibe'), canonicalShared, {
+    preserveSubagent: true, recordedWorkspaceId: 'ws-source-machine-vibe', recordedWorkspaceTitle: 'Vibe Coding',
+  })
+  assert.equal(byTitle.sessions[0].subagent, false)
+  assert.deepEqual(dsh.sessionIds, [], 'the first workspace owning the directory is not used')
+  assert.deepEqual(vibe.sessionIds, ['session-restore-vibe'])
+  assert.equal(host.registry.headers.get('session-restore-vibe').cwd, canonicalShared)
+  const listed = await host.call('list', {})
+  assert.equal(listed.json.sessions.find(row => row.id === 'session-restore-vibe').workspaceId, vibe.id)
+
+  // A matching local workspace id is authoritative even when the recorded
+  // title points at a different workspace sharing the directory.
+  await __hostTestInternals.importArchive(host.ctx, packageFor('session-restore-dsh'), canonicalShared, {
+    preserveSubagent: true, recordedWorkspaceId: dsh.id, recordedWorkspaceTitle: 'Vibe Coding',
+  })
+  assert.deepEqual(dsh.sessionIds, ['session-restore-dsh'])
+  assert.deepEqual(vibe.sessionIds, ['session-restore-vibe'])
+
+  // If the recorded workspace is absent locally, create a separately titled
+  // workspace at that directory instead of attaching to an unrelated owner.
+  const before = host.registry.entities.size
+  const createdResult = await __hostTestInternals.importArchive(host.ctx, packageFor('session-restore-new'), canonicalShared, {
+    preserveSubagent: true, recordedWorkspaceId: 'ws-not-here', recordedWorkspaceTitle: '另一台机器的工作区',
+  })
+  assert.equal(createdResult.sessions[0].sessionId, 'session-restore-new')
+  assert.equal(host.registry.entities.size, before + 1)
+  const created = [...host.registry.entities.values()].find(entity => entity.id !== dsh.id && entity.id !== vibe.id)
+  assert.equal(created.title, '另一台机器的工作区')
+  assert.deepEqual(created.sessionIds, ['session-restore-new'])
+  assert.deepEqual(dsh.sessionIds, ['session-restore-dsh'])
+  assert.deepEqual(vibe.sessionIds, ['session-restore-vibe'])
+})
+
+test('restore preparation and import create a missing shared-directory workspace separately', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'dsme-restore-missing-shared-'))
+  const shared = join(root, 'shared')
+  const unrelated = join(root, 'unrelated-existing-directory')
+  await mkdir(shared, { recursive: true })
+  await mkdir(unrelated, { recursive: true })
+  const canonicalShared = await realpath(shared)
+  const canonicalUnrelated = await realpath(unrelated)
+  const host = makeModernHost(root, [canonicalShared])
+  t.after(async () => { await rm(root, { recursive: true, force: true }) })
+  const existing = [...host.registry.entities.values()][0]
+  existing.title = 'DeepSeek Harness'
+  assert.equal(existing.path, canonicalShared)
+
+  const createCalls = []
+  const baseCreate = host.registry.create.bind(host.registry)
+  host.registry.create = async function (path, title) {
+    createCalls.push({ path, title })
+    return baseCreate(path, title)
+  }
+
+  // Machine B only has DeepSeek Harness at the shared directory. Its Vibe
+  // Coding workspace was removed, while machine A's backup still records it.
+  const manifest = {
+    workspaceKey: workspaceKey(canonicalShared),
+    workspaceId: 'ws-source-vibe',
+    title: 'Vibe Coding',
+    path: canonicalShared,
+    directories: [canonicalShared],
+    // Older backups embedded every environment and could name a polluted
+    // defaultEnvironmentId. Only directories belonging to this workspace may
+    // be restored; another existing directory must not leak into the new one.
+    defaultEnvironmentId: 'env-polluted-other-workspace',
+    environments: [{ id: 'env-polluted-other-workspace', resources: [{ kind: 'dir', path: canonicalShared }, { kind: 'dir', path: canonicalUnrelated }] }],
+    sessionIds: ['session-restore-prepared-vibe'],
+  }
+  const preparation = await __hostTestInternals.prepareRestoreWorkspaces(host.ctx, [manifest])
+  assert.equal(preparation.created.length, 1, JSON.stringify(preparation.warnings))
+  assert.equal(preparation.skipped.length, 0)
+  const vibeId = preparation.created[0]
+  assert.notEqual(vibeId, existing.id)
+  const vibe = host.registry.entities.get(vibeId)
+  assert.equal(vibe.title, 'Vibe Coding')
+  assert.deepEqual(vibe.sessionIds, [])
+  assert.deepEqual(host.registry.environments.get(vibe.defaultEnvironmentId).resources, [{ kind: 'dir', path: canonicalShared }])
+  assert.equal(preparation.resourcesRestored.length, 0, 'a polluted environment table never adds another workspace directory')
+  assert.equal(createCalls.length, 1)
+  assert.notEqual(createCalls[0].path, canonicalShared, 'creation uses a private staging directory for the shared main directory')
+  assert.equal(existsSync(createCalls[0].path), false, 'the empty staging directory is removed')
+
+  // Existing DeepSeek Harness keeps its identity, title, resources and empty
+  // accounting. The restored session goes to the newly created Vibe Coding.
+  assert.equal(existing.title, 'DeepSeek Harness')
+  assert.deepEqual(workspaceDirectoriesForTest(host, existing), [canonicalShared])
+  assert.deepEqual(existing.sessionIds, [])
+  const header = { type: 'session', version: 4, id: 'session-restore-prepared-vibe', cwd: canonicalShared, createdAt: 1, isSeeded: false, delegationDepth: 0 }
+  const text = JSON.stringify(header) + '\n' + JSON.stringify({ type: 'event', seq: 1, time: 2, data: {} }) + '\n'
+  const archive = writeArchive('zip', [
+    { name: 'session/' + LOG_NAME, data: encodeLog(text, true) },
+    { name: 'session/manifest.json', data: Buffer.from(JSON.stringify({
+      schema: 1, kind: 'dsh-session-export', formatVersion: 2, sessionId: header.id, title: 'Restored Vibe session', version: 4,
+      createdAt: 1, cwd: canonicalShared, parentSession: null, origin: null, isSeeded: false, delegationDepth: 0, archived: false,
+      logName: LOG_NAME, attachments: [], missingAttachments: [], draftName: null,
+      workspace: { workspaceId: 'ws-source-vibe', title: 'Vibe Coding', path: canonicalShared, directories: [canonicalShared] },
+    }), 'utf8') },
+  ])
+  const restored = await __hostTestInternals.importArchive(host.ctx, archive, canonicalShared, {
+    preserveSubagent: true, recordedWorkspaceId: 'ws-source-vibe', recordedWorkspaceTitle: 'Vibe Coding',
+  })
+  assert.equal(restored.sessions[0].sessionId, header.id)
+  assert.deepEqual(vibe.sessionIds, [header.id])
+  assert.deepEqual(existing.sessionIds, [])
+  assert.equal(existing.title, 'DeepSeek Harness')
+  assert.equal(host.registry.environments.get(vibe.defaultEnvironmentId).resources[0].path, canonicalShared)
+  assert.equal(createCalls.length, 1, 'import reuses the workspace prepared for this backup identity')
+})
+
+function workspaceDirectoriesForTest(host, entity) {
+  const environment = host.registry.environments.get(entity.defaultEnvironmentId)
+  return environment.resources.filter(resource => resource.kind === 'dir').map(resource => resource.path)
+}
+
+test('restore rolls back a separate staged workspace when its main directory cannot be assigned', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'dsme-restore-rollback-'))
+  const shared = join(root, 'shared')
+  await mkdir(shared, { recursive: true })
+  const canonicalShared = await realpath(shared)
+  const host = makeModernHost(root, [canonicalShared])
+  t.after(async () => { await rm(root, { recursive: true, force: true }) })
+  const existing = [...host.registry.entities.values()][0]
+  existing.title = 'DeepSeek Harness'
+  const createCalls = []
+  const baseCreate = host.registry.create.bind(host.registry)
+  host.registry.create = async function (path, title) {
+    createCalls.push({ path, title })
+    return baseCreate(path, title)
+  }
+  const originalSetResources = host.registry.environments.setResources
+  host.registry.environments.setResources = async function () { throw new Error('simulated environment update failure') }
+
+  const header = { type: 'session', version: 4, id: 'session-restore-rollback', cwd: canonicalShared, createdAt: 1, isSeeded: false, delegationDepth: 0 }
+  const text = JSON.stringify(header) + '\n' + JSON.stringify({ type: 'event', seq: 1, time: 2, data: {} }) + '\n'
+  const archive = writeArchive('zip', [
+    { name: 'session/' + LOG_NAME, data: encodeLog(text, true) },
+    { name: 'session/manifest.json', data: Buffer.from(JSON.stringify({
+      schema: 1, kind: 'dsh-session-export', formatVersion: 2, sessionId: header.id, title: 'Will fail', version: 4,
+      createdAt: 1, cwd: canonicalShared, parentSession: null, origin: null, isSeeded: false, delegationDepth: 0, archived: false,
+      logName: LOG_NAME, attachments: [], missingAttachments: [], draftName: null,
+      workspace: { workspaceId: 'ws-source-vibe', title: 'Vibe Coding', path: canonicalShared, directories: [canonicalShared] },
+    }), 'utf8') },
+  ])
+  await assert.rejects(
+    () => __hostTestInternals.importArchive(host.ctx, archive, canonicalShared, {
+      preserveSubagent: true, recordedWorkspaceId: 'ws-source-vibe', recordedWorkspaceTitle: 'Vibe Coding',
+    }),
+    error => error && error.code === 'target-register-failed' && /simulated environment update failure/.test(error.message),
+  )
+  assert.equal(createCalls.length, 1)
+  assert.notEqual(createCalls[0].path, canonicalShared)
+  assert.equal(existsSync(createCalls[0].path), false, 'staging directory is cleaned after failure')
+  assert.deepEqual([...host.registry.entities.values()].map(entity => entity.id), [existing.id], 'the incomplete new workspace was rolled back')
+  assert.equal(existing.title, 'DeepSeek Harness')
+  assert.deepEqual(workspaceDirectoriesForTest(host, existing), [canonicalShared])
+  assert.deepEqual(existing.sessionIds, [])
+  assert.equal((await host.listLogs()).length, 0, 'no session was written')
+  host.registry.environments.setResources = originalSetResources
 })
 
 test('host move carries nested subagent and side contexts with the root on DSH 0.4', async (t) => {
