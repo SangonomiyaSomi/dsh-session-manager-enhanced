@@ -45,11 +45,28 @@ const sandbox = {
   URL: { createObjectURL() { return 'blob:test'; }, revokeObjectURL() {} },
 };
 sandbox.globalThis = sandbox;
+const fetchCalls = [];
+let stopResponse = { status: 200, payload: { ok: true, results: [] } };
+sandbox.fetch = async function (url, init) {
+  const body = init && typeof init.body === 'string' ? JSON.parse(init.body) : null;
+  fetchCalls.push({ url: String(url), body });
+  let payload;
+  let status = 200;
+  if (String(url).endsWith('/stop')) {
+    status = stopResponse.status;
+    payload = stopResponse.payload;
+  } else if (String(url).endsWith('/list')) {
+    payload = { ok: true, version: 'test', sessions: [], workspaces: [], archivedSessionIds: [], cache: null };
+  } else {
+    throw new Error('unexpected fetch: ' + url);
+  }
+  return { ok: status >= 200 && status < 300, status, async text() { return JSON.stringify(payload); } };
+};
 // Expose the pure session-view helpers to this smoke test without changing the
 // bundle's public shape. The injected statement only reads factory bindings.
 const testableSource = source.replace(
   '    function visibleSessions(state) {',
-  '    window.__dsmeTestHooks = { visibleSessions: visibleSessions, sessionMatchesFilters: sessionMatchesFilters, initialState: initialState, store: store, sessionSelectionModel: sessionSelectionModel, selectAllIds: selectAllIds, dependentContextIds: dependentContextIds };\n    function visibleSessions(state) {',
+  '    window.__dsmeTestHooks = { visibleSessions: visibleSessions, sessionMatchesFilters: sessionMatchesFilters, initialState: initialState, store: store, sessionSelectionModel: sessionSelectionModel, selectAllIds: selectAllIds, dependentContextIds: dependentContextIds, canStopSession: canStopSession, stopSessions: stopSessions, StopDialog: StopDialog };\n    function visibleSessions(state) {',
 );
 assert.notEqual(testableSource, source, 'pure session-view hooks located');
 vm.runInNewContext(testableSource, sandbox, { filename: 'lib/client.js' });
@@ -298,6 +315,95 @@ assert.deepEqual(parentMenu.map((action) => action.id), ['dsme.merge', 'dsme.mov
 assert.equal(parentMenu.find((action) => action.id === 'dsme.delete').disabled, false);
 const runningChildMenu = Array.from(sessionMenu.resolve({ sessionId: selRunningChild }));
 assert.equal(runningChildMenu.find((action) => action.id === 'dsme.delete').disabled, true, 'running child is never deletable');
+
+// ---------------------------------------------------------------------------
+// v0.4.5: manually stop a running session. Only ordinary running rows get the
+// action; the menu opens a second-confirmation dialog which stays disabled
+// until the explicit acknowledgement checkbox is ticked.
+// ---------------------------------------------------------------------------
+const { canStopSession, stopSessions, StopDialog } = hooks;
+assert.equal(canStopSession(selectionFixtures.find((session) => session.id === selRunningRoot)), true, 'ordinary running session can be stopped');
+assert.equal(canStopSession(selectionFixtures.find((session) => session.id === selParent)), false, 'idle session has no stop action');
+assert.equal(canStopSession(selectionFixtures.find((session) => session.id === selRunningChild)), false, 'subagent context follows its parent and cannot be stopped separately');
+assert.equal(canStopSession({ id: 'side-running', origin: 'side', subagent: false, running: true }), false, 'side context follows its parent and cannot be stopped separately');
+assert.equal(canStopSession(null), false);
+
+store.state = { ...selectState };
+const runningRootMenu = Array.from(sessionMenu.resolve({ sessionId: selRunningRoot }));
+assert.deepEqual(runningRootMenu.map((action) => action.id), ['dsme.stop', 'dsme.merge', 'dsme.move', 'dsme.backup', 'dsme.delete'], 'running ordinary row exposes stop before the blocked actions');
+const stopAction = runningRootMenu.find((action) => action.id === 'dsme.stop');
+assert.equal(stopAction.danger, true);
+assert.equal(typeof stopAction.run, 'function');
+assert.equal(runningChildMenu.some((action) => action.id === 'dsme.stop'), false, 'running subagent menu has no independent stop action');
+assert.equal(parentMenu.some((action) => action.id === 'dsme.stop'), false, 'idle menu does not offer stop');
+stopAction.run();
+assert.equal(store.state.dialog.kind, 'stop');
+assert.deepEqual(Array.from(store.state.dialog.ids), [selRunningRoot]);
+
+const stopDialog = StopDialog({ ids: [selRunningRoot] });
+assert.match(stopDialog.props.title, /再次确认/);
+const [stopCancel, stopConfirm] = stopDialog.props.footer;
+assert.equal(stopCancel.props.disabled, false, 'cancel is always available');
+assert.equal(stopConfirm.props.disabled, true, 'final danger button is disabled until acknowledgement');
+assert.match(stopConfirm.props.className, /\bdanger\b/, 'final button uses the danger style');
+const collectText = (node) => {
+  if (node == null || typeof node === 'boolean') return '';
+  if (typeof node === 'string' || typeof node === 'number') return String(node);
+  if (Array.isArray(node)) return node.map(collectText).join(' ');
+  return collectText(node.children);
+};
+const findNodes = (node, predicate, out = []) => {
+  if (node == null || typeof node !== 'object') return out;
+  if (Array.isArray(node)) { for (const item of node) findNodes(item, predicate, out); return out; }
+  if (predicate(node)) out.push(node);
+  findNodes(node.children, predicate, out);
+  if (node.props && node.props.footer) findNodes(node.props.footer, predicate, out);
+  return out;
+};
+const stopText = collectText(stopDialog.children);
+assert.match(stopText, /没有智能体正在为这个会话运行/, 'dialog warns to ensure no agent is running');
+assert.match(stopText, /丢弃尚未处理的排队输入/, 'dialog explains queued input is discarded');
+assert.match(stopText, /外部副作用无法撤销/, 'dialog warns about irreversible external side effects');
+assert.match(collectText(stopConfirm.children), /确认停止会话/, 'final button carries an explicit confirm label');
+const ackBoxes = findNodes(stopDialog.children, (node) => node.type === 'input' && node.props && node.props.type === 'checkbox');
+assert.equal(ackBoxes.length, 1, 'dialog has one acknowledgement checkbox');
+assert.equal(ackBoxes[0].props.checked, false, 'acknowledgement starts unticked');
+assert.equal(typeof ackBoxes[0].props.onChange, 'function');
+assert.ok(source.includes('disabled: !acknowledged'), 'confirm button is gated by the acknowledgement state');
+assert.ok(source.includes("setAcknowledged(event.target.checked)"), 'checkbox updates acknowledgement only from an explicit click');
+assert.ok(source.includes("openDialog({ kind: 'stop', ids: [session.id] })"), 'row Stop button opens the confirmation dialog');
+assert.ok(source.includes("canStopSession(session)"), 'row gates the Stop button with the ordinary-running rule');
+assert.ok(source.includes("postJson('stop', { ids: ids, confirm: true })"), 'client sends explicit confirmation to the host');
+
+store.state = { ...selectState };
+fetchCalls.length = 0;
+stopResponse = {
+  status: 200,
+  payload: { ok: true, results: [{ id: selRunningRoot, ok: true, value: { sessionId: selRunningRoot, stopped: true, wasRunning: true, released: true, warnings: [] } }] },
+};
+assert.equal(await stopSessions([selRunningRoot]), true, 'released stop succeeds');
+assert.equal(fetchCalls[0].url, '/api/session-manager-enhanced/stop');
+assert.deepEqual(fetchCalls[0].body, { ids: [selRunningRoot], confirm: true }, 'request carries explicit confirm:true');
+assert.ok(fetchCalls.some((call) => call.url.endsWith('/list')), 'success refreshes the session list');
+assert.match(store.state.toast.message, /释放写入句柄/, 'success reports that the write holder was released');
+assert.equal(store.state.toast.tone, 'info');
+assert.equal(store.state.busy, null);
+
+stopResponse = {
+  status: 200,
+  payload: { ok: true, results: [{ id: selRunningRoot, ok: true, value: { sessionId: selRunningRoot, stopped: true, wasRunning: true, released: false, warnings: ['not released'] } }] },
+};
+assert.equal(await stopSessions([selRunningRoot]), false, 'unreleased writer is reported as partial failure');
+assert.equal(store.state.toast.tone, 'warn');
+assert.match(store.state.toast.message, /写入句柄未在等待时间内释放/);
+
+fetchCalls.length = 0;
+stopResponse = { status: 409, payload: { ok: false, error: { code: 'stop-timeout', message: 'session still running' } } };
+assert.equal(await stopSessions([selRunningRoot]), false, 'host refusal is reported as failure');
+assert.equal(fetchCalls.length, 1, 'failed stop does not pretend to refresh');
+assert.equal(store.state.toast.tone, 'error');
+assert.match(store.state.toast.message, /停止失败: session still running/);
+assert.equal(store.state.busy, null);
 store.state = { ...initialState };
 
 console.log('client bundle smoke test passed');

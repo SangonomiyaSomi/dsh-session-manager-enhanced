@@ -1547,3 +1547,160 @@ test('host reports a locked leftover context, and that orphan can be deleted man
   remainingIds = (await host.listLogs()).map(entry => entry.header.id)
   assert.deepEqual(remainingIds, [])
 })
+
+test('host stop requires explicit confirmation, releases a live running session and unblocks its deletion', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'dsme-stop-route-'))
+  const workspaceA = join(root, 'workspace-a')
+  await mkdir(workspaceA, { recursive: true })
+  const canonicalA = await realpath(workspaceA)
+  const host = makeModernHost(root, [canonicalA])
+  t.after(async () => { await rm(root, { recursive: true, force: true }) })
+  const id = 'session-00000000-0000-4000-8000-000000000901'
+  const header = ordinaryHeader(id, canonicalA, 100)
+  await writeSession(root, header, eventLines([plainMessage(1797000000101, 'hello')]))
+
+  let idleResolve
+  const idle = new Promise(resolve => { idleResolve = resolve })
+  const activeWriters = new Set([id])
+  const calls = { cancel: [], parallel: [], scopeDispose: 0, agentDetach: 0, sessionDetach: 0, probes: 0, releases: 0 }
+  const session = { id, header }
+  const agent = {
+    id,
+    session,
+    status: 'running',
+    scope: { async dispose() { calls.scopeDispose += 1 } },
+    cancel(options) {
+      calls.cancel.push(options)
+      agent.status = 'idle'
+      idleResolve()
+    },
+    whenIdle() { return agent.status === 'running' ? idle : Promise.resolve() },
+  }
+  const agentEntry = { id, agent }
+  const sessionEntry = {
+    id,
+    session,
+    detach() {
+      if (sessions.store.get(id) !== sessionEntry) return
+      calls.sessionDetach += 1
+      sessions.store.delete(id)
+      // The real persistence listener closes the writer asynchronously from
+      // session/disposed; deleting it here releases the write ownership.
+      activeWriters.delete(id)
+    },
+  }
+  const agents = {
+    store: new Map([[id, agentEntry]]),
+    get(value) { return this.store.get(value)?.agent },
+    detachEntered(entry) {
+      if (this.store.get(id) !== entry) return
+      calls.agentDetach += 1
+      this.store.delete(id)
+    },
+  }
+  const sessions = { store: new Map([[id, sessionEntry]]), get(value) { return this.store.get(value)?.session } }
+  host.services.agents = agents
+  host.services.sessions = sessions
+  host.ctx.parallel = async (name, payload) => { calls.parallel.push({ name, payload }) }
+  host.services.sessionPersistence.reserveDeletion = async value => {
+    calls.probes += 1
+    if (activeWriters.has(value)) {
+      const error = new Error(`session "${value}" is already owned by an active write handle`)
+      error.name = 'SessionAlreadyOwnedError'
+      throw error
+    }
+    return { async delete() { throw new Error('stop must never delete session history') }, async release() { calls.releases += 1 } }
+  }
+  host.registry.deleteSession = async value => {
+    if (activeWriters.has(value)) {
+      const error = new Error(`session "${value}" is already owned by an active write handle`)
+      error.name = 'SessionAlreadyOwnedError'
+      throw error
+    }
+    const entry = (await host.listLogs()).find(candidate => candidate.header.id === value)
+    if (entry) await rm(dirname(entry.logPath), { recursive: true, force: true })
+    for (const entity of host.registry.entities.values()) entity.sessionIds = entity.sessionIds.filter(item => item !== value)
+    host.registry.headers.delete(value)
+    return [value]
+  }
+
+  // First and second confirmation are enforced by the host too, not only by
+  // buttons in the client: absent or non-boolean confirmation changes nothing.
+  for (const body of [{ ids: [id] }, { ids: [id], confirm: false }, { ids: [id], confirm: 'true' }, { ids: [id], confirm: 1 }]) {
+    const refused = await host.call('stop', body)
+    assert.equal(refused.status, 400, JSON.stringify(body))
+    assert.equal(refused.json.ok, false)
+    assert.equal(refused.json.error.code, 'stop-confirm-required')
+  }
+  assert.equal(calls.cancel.length, 0)
+  assert.equal(calls.parallel.length, 0)
+  assert.equal(calls.scopeDispose + calls.agentDetach + calls.sessionDetach, 0)
+  assert.equal(calls.probes, 0)
+  assert.equal(agents.get(id), agent)
+  assert.equal(activeWriters.has(id), true)
+  const before = await host.call('list', {})
+  assert.equal(before.json.sessions.find(row => row.id === id).running, true)
+
+  const stopped = await host.call('stop', { ids: [id], confirm: true })
+  assert.equal(stopped.status, 200, JSON.stringify(stopped.json))
+  assert.equal(stopped.json.results.length, 1)
+  const item = stopped.json.results[0]
+  assert.equal(item.ok, true, JSON.stringify(item))
+  assert.equal(item.value.sessionId, id)
+  assert.equal(item.value.stopped, true)
+  assert.equal(item.value.wasRunning, true)
+  assert.equal(item.value.cancelRequested, true)
+  assert.equal(item.value.released, true)
+  assert.equal(item.value.releaseMode, 'scope-dispose')
+  assert.deepEqual(item.value.warnings, [])
+  assert.deepEqual(calls.cancel, [{ kind: 'user' }])
+  assert.deepEqual(calls.parallel, [{ name: 'workspace/session-stop', payload: { sessionIds: [id] } }])
+  assert.equal(calls.scopeDispose, 1)
+  assert.equal(calls.agentDetach, 1)
+  assert.equal(calls.sessionDetach, 1)
+  assert.equal(activeWriters.has(id), false)
+  assert.ok(calls.probes >= 1)
+  assert.equal(calls.releases, 1)
+  assert.equal(agents.get(id), undefined)
+  assert.equal(sessions.get(id), undefined)
+  const after = await host.call('list', {})
+  assert.equal(after.json.sessions.find(row => row.id === id).running, false)
+
+  // With the live holder and write ownership released, the normal deletion
+  // path succeeds. Stop itself never deletes or truncates the log.
+  assert.equal((await host.listLogs()).length, 1)
+  const deleted = await host.call('delete', { ids: [id] })
+  assert.equal(deleted.status, 200, JSON.stringify(deleted.json))
+  assert.equal(deleted.json.results[0].ok, true, JSON.stringify(deleted.json.results[0]))
+  assert.deepEqual(deleted.json.results[0].value.deletedIds, [id])
+  assert.deepEqual(await host.listLogs(), [])
+})
+
+test('host stop refuses dependent subagent and side contexts before touching their live agent', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'dsme-stop-dependent-'))
+  const workspaceA = join(root, 'workspace-a')
+  await mkdir(workspaceA, { recursive: true })
+  const host = makeHost(root, [workspaceA])
+  t.after(async () => { await rm(root, { recursive: true, force: true }) })
+  const ids = ['sub-child-stop-test', 'side-context-stop-test']
+  await writeSession(root, { id: ids[0], version: 4, cwd: workspaceA, createdAt: 1, origin: 'subagent', parentSession: 'missing-parent' })
+  await writeSession(root, { id: ids[1], version: 4, cwd: workspaceA, createdAt: 2, origin: 'side', parentSession: 'missing-parent' })
+  let cancelled = 0
+  let parallel = 0
+  host.services.agents = {
+    get(id) {
+      return ids.includes(id) ? { status: 'running', cancel() { cancelled += 1 }, whenIdle() { return Promise.resolve() } } : undefined
+    },
+  }
+  host.ctx.parallel = async () => { parallel += 1; return [] }
+  const response = await host.call('stop', { ids, confirm: true })
+  assert.equal(response.status, 200)
+  for (const item of response.json.results) {
+    assert.equal(item.ok, false)
+    assert.equal(item.error.code, 'subagent-context')
+    assert.match(item.error.message, /stop the parent session/)
+  }
+  assert.equal(cancelled, 0)
+  assert.equal(parallel, 0)
+  assert.equal((await host.listLogs()).length, 2)
+})

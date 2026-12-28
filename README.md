@@ -1,6 +1,6 @@
 # dsh-session-manager-enhanced
 
-用于 DeepSeek Harness 的增强版会话管理插件。把所有工作区的会话集中到一处，批量移动、归档、删除、导出与导入，救援会话输入框里还没发出去的草稿，并支持手动或自动同步到自己的 Git 仓库或 OneDrive 文件夹；会话标题随日志同步，置顶顺序、手动排序与排序模式也可以一并同步。v0.4.1 起支持 DSH 0.3.x 与 0.4.x 之间的双向迁移：导出与备份统一写新版归档格式，导入、还原与合并会自动按目标 DSH 的版本转换数据。v0.4.2 起，子智能体上下文不会再因为没有标题而被备份排除：同步备份与还原会保留它们的身份、父会话归属与内容；会话页默认收起这些上下文，可用“显示子智能体会话”开关展开查看。本版同时适配 DSH 0.4.0-alpha.2。。v0.4.3 起，会话合并会保留变更请求所需的工具与绑定记录、子智能体目录、时间线插件记录、目标／待办／审批等可持久化信息，不再只留下对话正文；旧版合并已经丢弃且没有来源的数据不在自动恢复范围内。
+用于 DeepSeek Harness 的增强版会话管理插件。把所有工作区的会话集中到一处，批量移动、归档、删除、导出与导入，救援会话输入框里还没发出去的草稿，并支持手动或自动同步到自己的 Git 仓库或 OneDrive 文件夹；会话标题随日志同步，置顶顺序、手动排序与排序模式也可以一并同步。v0.4.5 起可在列表行或右键菜单手动停止普通运行中的会话：必须二次确认已没有智能体在运行，停止会取消当前轮次、释放实时持有与写入句柄，使会话恢复空闲并可删除；并会在插件启动时修复 DSH 0.4 中因手工搬动 `.dsh/sessions` 目录造成的“日志头 `cwd` 与存储桶不一致”：仅在旧目录已不存在、实际桶唯一对应已注册且存在的目录时重写头部并逐文件备份，保留全部事件与标题，解除会话打不开及无关会话无法删除的问题；DSH 0.3 的数据不改写。v0.4.1 起支持 DSH 0.3.x 与 0.4.x 之间的双向迁移：导出与备份统一写新版归档格式，导入、还原与合并会自动按目标 DSH 的版本转换数据。v0.4.2 起，子智能体上下文不会再因为没有标题而被备份排除：同步备份与还原会保留它们的身份、父会话归属与内容；会话页默认收起这些上下文，可用“显示子智能体会话”开关展开查看。本版同时适配 DSH 0.4.0-alpha.2。。v0.4.3 起，会话合并会保留变更请求所需的工具与绑定记录、子智能体目录、时间线插件记录、目标／待办／审批等可持久化信息，不再只留下对话正文；旧版合并已经丢弃且没有来源的数据不在自动恢复范围内。
 
 ---
 
@@ -96,6 +96,24 @@
 - **先备份再原子替换**：改写前把原文件原样保存为同目录的 `workspace.json.repair-backup-<UTC 时间>.bak`（已有同名文件时追加序号），再用临时文件加原子重命名替换目标文件。修复完成后的后续启动不会重复改写或再次备份。
 - **结果可见**：本次启动实际修复或遇到问题时，打开“会话管理增强版”会弹出一次提示，说明清理的重复记账数量与备份文件名；`list` 接口的响应同时附带 `startupRepair` 报告。注册表正常时不提示，也不改写文件。
 - **不猜测**：会话日志缺失、损坏或指向多个位置，实际所在工作区并未持有该记账，多个工作区声明同一路径，或文件不是可识别的 v2/v3 workspace 数据（例如 v3 缺少 `environments` 表、环境记录不存在或资源不是目录）时，文件保持原样并记录警告，仍需人工处理。自动修复不会删除或恢复任何会话日志，也不处理重复 `sessionIds` 以外的注册表损坏。
+
+### 启动时自动修复错位的 DSH 0.4 会话日志（v0.4.5）
+
+DSH 0.4 的 JSONL 持久化用日志头 `id + cwd` 校验实际存储位置：日志必须位于 `<DSH_HOME>/sessions/<projectKey(cwd)>/<encodeSegment(id)>/`。如果手工把会话目录移到另一个工作区桶里却没有同步改写头部，DSH 会把日志视为 `corrupt session log`；这不仅让旧目录已删的会话发消息时报 `working-directory: directory does not exist`，还会让 `workspaceRegistry.deleteSession` 在删除任何会话前枚举全部日志头时失败。自 v0.4.5 起，插件加载时会在登记修复之后检查 DSH 0.4（workspace 单元 v3）的会话存储：
+
+- **只修可唯一证明的错位日志**：日志头可读、ID 与存储目录相符、头部 `cwd` 已不存在，且日志实际所在的桶反向对应 `workspace.json` 当前登记且真实存在的唯一目录（中文、空格等目录名按 DSH 的桶编码比较）时，才把头部 `cwd` 重写为该目录，让会话在原桶原地恢复可用。工作区成员账目、归档/置顶、标题、会话 ID、子智能体归属与事件正文不变。
+- **先备份、原子替换、回读校验**：每个日志改写前先把原压缩字节原样保存为同目录 `<日志文件名>.repair-backup-<UTC 时间>.bak`（不匹配会话日志枚举规则），再用临时文件加原子重命名替换，并回读检查 ID、`cwd` 与新桶一致；单个文件失败只记入 `failed`，不影响其他可修日志。再次启动为 `clean`，不会重复备份。
+- **DSH 0.3 与其他不确定情况不改写**：legacy workspace 单元 v2、正常日志、仅目录缺失但桶身份本来正确的日志均跳过；旧 `cwd` 仍存在、实际桶找不到唯一已注册现存目录（或匹配多个目录）、目录名与头部 ID 不符、日志不可读时只记入 `unresolved` 并保持原字节不动。`Vibe Coding` 等旧目录已删但桶位置本来就匹配的日志不会被误判成 corrupt，也不会被自动改 `cwd`。
+- **结果可见**：实际修复或遇到问题时插件日志给出摘要，`POST /api/session-manager-enhanced/list` 的响应附带 `storageRepair` 报告（`repaired`、`unresolved`、`failed`；dry-run 时使用 `planned`）。该修复只处理存储身份，不代替修改工作区目录资源或回退用户数据；修改真实日志前建议先关闭 DSH 并保留 `.repair-backup-*.bak`。
+
+### 手动停止运行中的会话（v0.4.5）
+
+DSH 的“运行中”状态可能滞留，或在删除时会话已被标记为空闲却仍被后台写入句柄占用，删除返回 `already owned by an active write handle`。v0.4.5 为普通运行中的会话提供手动停止入口：列表行内显示红色“停止”按钮，右键菜单同时提供“停止运行中的会话…”。
+
+- **必须二次确认**：首次点击只打开确认弹窗，不执行停止。弹窗红色警示：仅在确认没有智能体实际运行时才继续，否则可能中断生成/工具调用并造成外部副作用。必须显式勾选“我已确认没有智能体在运行…”之后红色“确认停止会话”按钮才会启用。宿主 `stop` 路由也强制要求请求体 `confirm: true`（必须是布尔真值），未确认返回 `stop-confirm-required` 且不取消、不解绑、不探测任何句柄。
+- **真正停止并释放，而非只改徽标**：确认后先直接 `agent.cancel({ kind: 'user' })`（默认清理排队输入）并触发 `workspace/session-stop` 让各提供者停止相关工作；等待该 Agent 的 `whenIdle()` 真正结束。对仍挂在 live store 中的空闲 Agent，优先调用公开的 `dispose()`；当前 DSH 0.4.0-rc.1 桌面控制器未保存 `AgentHandle.dispose` 时，释放该 Agent 的作用域并只从 `agents`/`sessions` store detach 这个精确目标，触发 `session/disposed` 让持久层 drain 并关闭写句柄。随后通过短生命周期 `reserveDeletion()` 探测并立即 `release()` 写所有权，确认不会与紧随其后的正常删除冲突。整个停止过程不删除、不截断、不重写任何会话日志。
+- **失败即停手**：超时内没有达到 idle 会返回 `stop-timeout`，不会强制 detach 仍在运行的 Agent；如果已经停止但写句柄在等待时限内仍未释放，结果中 `released` 为 `false` 并附带警告，界面提示稍等后重试删除。没有 live Agent 但写锁仍被别处持有时返回 `stop-busy`，不会越权关闭其他进程的句柄。重复点击时若已无 live Agent 且写锁空闲，返回幂等的 `alreadyInactive`。
+- **只作用于普通运行中会话**：`subagent` 与 `side` 上下文跟随父会话生命周期，不显示停止入口，后端也会以 `subagent-context` 拒绝。停止不会自动在删除/归档时触发；普通删除仍保持原有行为。请仅在确有“运行中”状态滞留且确认没有智能体实际工作时使用。
 
 ### 草稿救援
 
@@ -333,11 +351,12 @@ dsh plugin add "<本目录绝对路径>"
 
 | 路由 | 作用 |
 | --- | --- |
-| `POST /api/session-manager-enhanced/list` | 会话、工作区、归档状态与标题快照；本次进程的启动修复实际改写了文件、遇到无法判定的冲突或修复失败时，附加 `startupRepair` 报告；子智能体上下文另返回 `origin`、`subagent`、`parentSessionId`、`delegationDepth`、`subagentLabel`、`subagentMode`、`subagentProvider`、`parentExists`、`parentTitle`、`rootSessionId`、`rootTitle` 等归属字段，工作区优先按父会话账目、否则按 `cwd` 判定 |
+| `POST /api/session-manager-enhanced/list` | 会话、工作区、归档状态与标题快照；本次进程的启动修复实际改写了文件、遇到无法判定的冲突或修复失败时，附加 `startupRepair` 报告；v0.4.5 起错位日志修复有动作、未解决项或失败时另附 `storageRepair` 报告；子智能体上下文另返回 `origin`、`subagent`、`parentSessionId`、`delegationDepth`、`subagentLabel`、`subagentMode`、`subagentProvider`、`parentExists`、`parentTitle`、`rootSessionId`、`rootTitle` 等归属字段，工作区优先按父会话账目、否则按 `cwd` 判定 |
 | `POST /api/session-manager-enhanced/merge/options` | 合并向导选项：可用 Agent 预设（含默认预设）、每个会话实际生效的预设与有效闭区间时间范围 `timeRange: { start, end }`（已剔除末尾失败轮与不继承的元事件）；列出候选时跳过子智能体上下文 |
 | `POST /api/session-manager-enhanced/merge` | 合并会话：`{ sourceIds, targetId, order, preset, keepOriginals, targetPath }`。`order` 可省略（宿主按有效时间范围从早到晚排序）；显式传入时必须时间升序。有效时间范围重叠或把较新的会话放前面返回 `merge-invalid-request`；所选预设没有参与会话实际使用过返回 `merge-preset-invalid`；返回新会话、顺序、环境头提供者与逐段统计、已删除原会话及警告；新会话按目标 DSH 的版本登记，环境事件不继承，登记或排序的遗留问题写入 `warnings`；子智能体上下文不能参与合并（直接请求返回 `merge-invalid-request`） |
 | `POST /api/session-manager-enhanced/move` | 批量移动会话到目标工作区 |
 | `POST /api/session-manager-enhanced/archive` | 批量归档或取消归档；子智能体上下文返回 `subagent-context`。DSH 0.4.0-alpha.2 上仍有活动工作（如后台任务、定时任务或运行中的子智能体）的会话返回 `session-active` 并列出活动类别，插件不会自动停止这些工作 |
+| `POST /api/session-manager-enhanced/stop` | v0.4.5：手动停止普通运行中的会话并释放其 live holder 与写所有权。请求体 `{ ids, confirm: true }`；`confirm` 非布尔真值返回 `stop-confirm-required` 且不执行任何操作；每个结果成功值含 `stopped`、`wasRunning`、`released`、`releaseMode`、`warnings`；超时返回 `stop-timeout`，非普通上下文返回 `subagent-context` |
 | `POST /api/session-manager-enhanced/delete` | 批量永久删除。删除普通会话时始终清理其整棵 subagent/side 上下文树：DSH 0.4.0-alpha.2 及以上先调用工作区注册表的 `deleteSession`，再按持久化结果核验并补偿漏删的后代；没有该接口的旧版由插件按“先后代、后父会话”自行级联。仍归属现存父会话的子智能体拒绝单独删除（`subagent-context`）；归属父会话已缺失的孤儿子会话可单独删除并连带清理其后代。成功结果含 `deletedIds`（实际已消失的根与后代）与可选的 `cascadedIds`（随父清理的后代）；个别后代暂时无法清理时返回可选的 `residualIds` 与 `warnings`。批量请求同时选中父子时按最高选中的祖先作为根执行，被级联的请求项返回成功并带 `cascadedBy`，不会重复删除或误报失败 |
 | `POST /api/session-manager-enhanced/cache/clean` | 只删除没有对应会话目录的孤立 `.json` 缓存文件 |
 | `POST /api/session-manager-enhanced/export` | 导出为 zip / tar.gz 附件；归档统一写新版归档格式（`formatVersion: 2`、新版工作区模型）；可包含普通会话或子智能体上下文（保留其身份信息） |
@@ -370,6 +389,8 @@ lib/compat.js          双版本兼容层：新版归档信封与现代工作区
 lib/archive.js         零依赖 zip / tar.gz 读写
 lib/log-format.js      DSH 会话日志格式：zstd 帧、header、编码/重写
 lib/startup-repair.js  启动时修复旧版残留的重复会话记账：按日志 header 判定归属、备份原文并原子替换 workspace.json
+lib/session-storage-repair.js  v0.4.5 启动时修复 DSH 0.4 中手工搬动的错位会话日志：仅在桶可唯一归属时重写头部 cwd，逐文件备份原字节并回读校验；DSH 0.3 不改写
+lib/session-stop.js    v0.4.5 手动停止运行中的普通会话：取消并等待 idle、释放 live Agent 的作用域/精确 store 条目、确认写句柄已释放；超时不解绑，不删除日志
 lib/sync.js            同步引擎：两种 provider（Git / OneDrive）、扫描（含子智能体标签与分组）、指纹、索引、备份/还原
 lib/preferences.js     视图偏好模型：从 dsh.workspace.view.v5 规范化排序/置顶快照、过滤无效会话 id、稳定哈希、防冲突基线
 lib/sync-cli.js        离线 CLI：DSH 退出后执行备份（两种同步方式通用）
@@ -400,10 +421,12 @@ npm test        # node --test test/
 - `test/host-merge.test.mjs`：宿主合并路由：`merge/options` 返回可用预设、实际生效预设与每个会话的有效时间范围；写入新的 zstd 日志到所选工作区并登记；默认保留原会话；取消保留时删除全部参与原会话；默认按有效时间升序、较新放前面/有效时间范围重叠/未知预设均被拒绝且不写入不删除。
 - `test/host-routes.test.mjs`：宿主会话路由、缓存清理、OneDrive 文件夹浏览/状态/配置路由，以及偏好镜像上报、备份/还原桥接、实时置顶重排、待应用确认流程；模拟新还原会话首次置顶被拒后重试成功、`unchanged` 布局下仍补回丢失的置顶，以及本机布局冲突时手动路由强制采用远端、持续拒绝时校验失败、记录日志并返回给客户端警告。v0.4.2 新增对子智能体列表归属/标签/父缺失/多级根会话、合并/移动/归档/删除拒绝、归档活动错误映射（session-active）、同步还原保留裸 UUID 子智能体与手动导入归一化为普通根会话、替换旧副本清理，以及优先调用 registry.deleteSession 级联删除等用例。v0.4.4 新增：旧版无 registry.deleteSession 时的多层 subagent/side 级联并保留普通 fork；注册表只删根或失败前已删根时由插件补偿残留；根仍在时绝不假装成功或绕过；孤儿子会话手动删除（含陈旧注册表索引误报时的回退与后代运行中阻止级联）；批量乱序父子成功且 `cascadedBy` 正确、未选中的兄弟与孙辈一并清理、单项失败隔离；被占用残留通过 `residualIds`/`warnings` 报告并在刷新列表中成为可手动删除的孤儿。
 - `test/startup-repair.test.mjs`：启动自动修复：跨工作区重复记账按日志头 `cwd` 归位、同一工作区内重复去重、多个冲突独立处理、原文备份与原子替换、幂等、不覆盖已有备份；日志缺失、损坏、歧义或归属不符及不支持的格式均不改写，混合场景只修复可判定项，并验证 `DSH_HOME` 解析与单进程只运行一次。
+- `test/session-storage-repair.test.mjs`：v0.4.5 错位存储修复：错桶根会话与孤儿子会话重新归属到实际桶对应的现存注册目录，事件帧与正文逐字节保持、原压缩字节备份、回读身份校验、dry-run 与幂等；正常日志、旧目录已删但身份本来匹配的日志、旧目录仍在、无唯一候选、目录名与 ID 不符及 DSH 0.3 workspace v2 不误改，并验证从插件入口导入时确会自动执行修复。
+- `test/session-stop.test.mjs`：v0.4.5 手动停止：取消并等待 idle 后才释放、优先公开 `dispose()`、未 idle 超时不解绑、已空闲 live holder 跳过取消、无 live Agent 时幂等/写锁被别处占用、写所有权异步释放与超时告警、无 `whenIdle` 的旧运行时回退、取消失败保留为警告。路由测试验证非布尔确认被拒且零副作用、确认后停止并立即正常删除的完整链路、子智能体/侧聊上下文被拒绝；客户端测试验证按钮与菜单门控、二次确认弹窗未勾选不可提交、请求体 `confirm:true` 及成功/未释放/拒绝提示。
 
 ## 限制
 
-- 运行中的会话不允许移动、归档、删除或导出，避免破坏正在写入的 Agent 状态。在 DSH 0.4.0-alpha.2 上，DSH 还会拒绝归档仍有活动工作（如后台任务、定时任务或运行中的子智能体）的会话；插件返回 `session-active` 并列出活动类别，不会自动停止这些工作。
+- 运行中的会话不允许移动、归档、删除或导出，避免破坏正在写入的 Agent 状态。在 DSH 0.4.0-alpha.2 上，DSH 还会拒绝归档仍有活动工作（如后台任务、定时任务或运行中的子智能体）的会话；插件返回 `session-active` 并列出活动类别，不会自动停止这些工作。v0.4.5 仅在你于普通运行中会话上显式点击“停止”并完成二次确认后才会取消并释放该会话；这属于有损的手动恢复操作，不适用于确实仍在工作的 Agent。
 - **合并日志的已知时间瑕疵**：当目标不是最早参与者时，受保护的 `system/message` 环境头被插到第一段后只改写回合/步骤坐标，仍保留原目标的时间，可能比紧随其后的第一段用户消息晚（本轮隔离实测到 1 处局部倒退）。DSH 0.4 与 0.3 都能列出并导出这种合并结果，导入另一版本也正常；后续版本将评估把该事件的时间改为宿主步骤时间。这不影响新旧版本兼容，但合并用于存档时请知悉。
 - **跨版本限制**：新归档统一为新版格式，但 DSH 0.3.x 只能通过本插件 v0.4.1 或更新版本的导入/还原读取转换后的数据；手工解包覆盖 DSH 数据目录、或使用旧版插件直接导入新版归档，不在兼容范围内。降级到旧版时，v3 多目录工作区的额外目录、环境 id 与环境上下文不可用（只保留归档默认环境的第一个目录并给出警告）。版本转换覆盖 DSH 0.4 相对 0.3.x 的新增必需事件 `environment/change`；未来 0.4.x 若新增其他旧版不识别的事件，需要后续适配。
 - **旧版 DSH 上的边界**：DSH 0.3.x 没有多目录和环境上下文；还原时只生成 v2 工作区，旧版无法使用的额外目录或排序/账目操作会记录在还原报告的 `downgraded` 或 `warnings` 中。合并到旧版时新日志不含 `environment/change`。
