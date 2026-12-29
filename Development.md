@@ -1,14 +1,8 @@
-# Development & version history
+# 开发与版本记录
 
-[简体中文（主文档）](#chinese) | [English](#english)
+简体中文 | [English](Development.en.md)
 
 本项目是 DeepSeek Harness（DSH）的纯源码插件。功能介绍、构建命令与安装方式在 [README.md](README.md)；本文件记录架构、本地开发与验证流程、国际化维护、兼容边界以及版本变更历史。
-
-<a id="chinese"></a>
-
-## 中文
-
-<a id="zh-architecture"></a>
 
 ### 架构与仓库结构
 
@@ -22,6 +16,8 @@
 - `locale/*.json`：DSH 插件管理器的标题与简介元数据；`assets/` 为图标与截图。
 - `test/*.test.mjs`：Node 内置测试运行器的自动化用例，不依赖外部测试框架。
 - `docs/`：历史发布说明与兼容资料；`docs/legacy-readme-v0.4.7.md` 是重构前 README 的只读归档。
+- `README.md` / `README.en.md`：中文 / 英文功能、构建与安装说明。
+- `Development.md` / `Development.en.md`：中文 / 英文架构、开发、发布与版本记录。
 
 ### 本地开发与测试
 
@@ -68,7 +64,7 @@ npm pack        # 生成候选 tgz（文件清单由 package.json files 控制�
 
 ### 版本记录
 
-- **v0.4.8（2026-12-29 发布）**：运行时 i18n 跟随 DSH 实时切换并修复非支持语言回退；错误边界本地化；新增日/西/法/德/俄/葡插件元数据；README 重写为中英双语且仅保留功能/构建/安装；新增双语 Development.md，迁入版本记录与开发流程；`npm test` 改为自动发现。
+- **v0.4.8（2026-12-29 发布）**：运行时 i18n 跟随 DSH 实时切换并修复非支持语言回退；错误边界本地化；新增日/西/法/德/俄/葡插件元数据；README 重写为仅保留功能/构建/安装的双语文档（现拆分为 `README.md` / `README.en.md`）；新增双语 Development 文档（现拆分为 `Development.md` / `Development.en.md`），迁入版本记录与开发流程；`npm test` 改为自动发现。
 - **v0.4.7（2026-12-29 发布）**：同步备份记录 `workspaceId`、标题和独立工作区清单；还原按归档身份选择工作区，共享主目录不再误归；DSH 0.4 缺少工作区时先以独占临时目录新建再设置共享主目录，避免复用/改名已有工作区；清洗旧备份夹带的环境表，只恢复自身目录；下一次备份会修复污染/陈旧清单且不重压未变日志。已实机验收 B 机仅默认工作区、无会话时批量还原正确。
 - **v0.4.6（2026-12-29 发布）**：未运行但仍 live 的会话显示「占用中」并支持确认后释放写句柄；合并把最后自有任务板重归属到新会话 ID，修复 Agent Teams 共享任务不显示；DSH 0.4 多目录/共享目录移动改为工作区 ID + 成员目录，允许同工作区换目录；移动根会话级联迁移全部子智能体和侧聊上下文，已就位根可再次移动补齐。同时继续兼容 DSH 0.3。
 - **v0.4.5**：手动停止普通运行中会话（二次确认、取消、等待 idle、释放）；新增 DSH 0.4 错桶日志的启动检测与基于日志头/实际桶的保守修复，逐文件备份、不改事件正文；升级与边界详见 `docs/release-notes-v0.4.5.md`。
@@ -88,7 +84,7 @@ npm pack        # 生成候选 tgz（文件清单由 package.json files 控制�
 
 - **运行时语言解析与实时切换**：旧实现可能参考浏览器语言，使非中文 DSH 界面误回退到中文；现在以 DSH `locale` 的 active locale 为准：`zh*` 使用简体中文，`en*` 及其他 DSH 界面语言统一回退英文，只有没有宿主 locale 时才参考 `navigator.language`。通过 `locale.subscribe` 更新 store 的 `localeRevision` 并立即重渲染，旧版没有订阅接口时仍可使用。加载失败/重试等错误边界也改用同一 `L(zh, en)` 助手，不再出现硬编码中文回退。
 - **插件元数据覆盖 8 种 DSH 语言**：在 `locale/` 原有 `zh`、`en` 基础上新增 `ja`、`es`、`fr`、`de`、`ru`、`pt` 的 `meta.title/description`。这些只覆盖插件管理器的标题与简介；运行时面板仍完整支持简体中文与英文，其他界面语言回退英文。
-- **文档结构**：README 只保留功能、截图、环境要求、构建检查与安装；架构、开发测试、i18n 维护、发布流程、兼容边界和版本记录迁入本文件。重构前 README 归档为 `docs/legacy-readme-v0.4.7.md`。`npm test` 改为内置测试运行器自动发现 `test/*.test.mjs`；发布包显式包含 `Development.md` 与全部 locale 资源。
+- **文档结构**：README 只保留功能、截图、环境要求、构建检查与安装；架构、开发测试、i18n 维护、发布流程、兼容边界和版本记录迁入 Development。中文与英文分别维护：`README.md` / `README.en.md` 与 `Development.md` / `Development.en.md`，各自使用本语言文字并提供语言切换链接。重构前 README 归档为 `docs/legacy-readme-v0.4.7.md`。`npm test` 改为内置测试运行器自动发现 `test/*.test.mjs`；发布包显式包含中英文 README、Development 与全部 locale 资源。
 - **验证**：系统 Node.js 26 与隔离运行时 Node.js 24 均运行 16 个测试文件、141 项通过、0 失败；`npm run check` 退出 0。新增 i18n 元数据校验，并覆盖 `en-US`、`ja-JP`、`pt-BR`、`zh-Hans-CN` 切换、稳定回退英文和订阅后重渲染。候选安装到 `VENV\0.4.0`（DSH 0.4.0-rc.1）与 `VENV\0.3.0`（DSH 0.3.0-rc.5）核对版本、文件哈希与加载配置；用户实机验收通过。功能与数据格式保持 v0.4.7。
 
 #### v0.4.7 — 共享目录跨设备还原
@@ -112,120 +108,5 @@ npm pack        # 生成候选 tgz（文件清单由 package.json files 控制�
 更早版本的完整细节保存在 `docs/legacy-readme-v0.4.7.md`、历史发布说明与 Git 历史中。
 
 ## 许可
-
-[MIT](LICENSE)
-
----
-
-<a id="english"></a>
-
-## English
-
-**English** | [简体中文](#chinese)
-
-This project is a source-only plugin for DeepSeek Harness (DSH). Features, build commands and installation are in [README.md](README.md). This document records architecture, local development and verification, i18n maintenance, compatibility boundaries and version history.
-
-### Architecture and repository layout
-
-- `index.js`: DSH Host entry exporting `apply/inject/name/VERSION`; runs startup repairs while the bundle is imported.
-- `lib/host.js`: Cordis Host plugin and `/api/session-manager-enhanced/*` routes. Reads session indexes, workspace registries and environment directories; serves move, archive, delete, merge, export/import, draft metadata and sync bridges.
-- `lib/client.js`: React web client registered through `window.__ModuleLoader__.load` with no build step. Contains the sidebar entry, manager page, dialogs, context menus and sync tab.
-- `lib/merge.js`, `lib/archive.js`, `lib/log-format.js`, `lib/compat.js`: merge/archive/log conversions and DSH 0.3/0.4 storage compatibility.
-- `lib/sync.js`, `lib/sync-cli.js`, `lib/preferences.js`: Git/OneDrive backup and restore, index, workspace manifests, view preferences and CLI.
-- `lib/session-stop.js`: stopping running sessions, releasing idle holds and probing write ownership.
-- `lib/startup-repair.js`, `lib/session-storage-repair.js`: duplicate workspace-accounting repair and conservative DSH 0.4 misbucketed-log repair with backups.
-- `locale/*.json`: localized plugin-manager titles and descriptions; `assets/` holds icons and screenshots.
-- `test/*.test.mjs`: Node built-in test runner suites with no external framework.
-   - `docs/`: historical release notes and compatibility references. `docs/legacy-readme-v0.4.7.md` archives the pre-restructure README read-only.
-
-### Local development and testing
-
-No dependency install or build step is required; source is the artifact.
-
-```powershell
-npm run check   # node --check over runtime JavaScript
-npm test        # node --test discovery of test/*.test.mjs
-npm pack        # candidate tgz controlled by package.json files
-```
-
-- Verification baseline: system Node.js 26 and isolated runtime Node.js 24.
-- `test/client.test.mjs` runs the real client bundle against lightweight React/DOM stubs, covering view models, move requests, stop/release confirmations and live locale switching.
-- `test/client-sync.test.mjs` drives the real sync page. `test/sync.test.mjs` and `test/onedrive.test.mjs` cover backup/restore, workspace identity across versions and sync policies.
-- `test/host-routes.test.mjs`, `test/host-merge.test.mjs`, `test/merge-preserve.test.mjs`, `test/session-stop.test.mjs`, `test/startup-repair.test.mjs`, `test/session-storage-repair.test.mjs` and `test/i18n.test.mjs` cover host routes, log operations and resource integrity.
-
-### Internationalization (i18n) maintenance
-
-- Runtime UI copy lives in `lib/client.js` through `normalizeUiLocale`, `syncLocale` and `L(zh, en)` and is fully maintained for **Simplified Chinese** and **English**.
-- The panel reads DSH's active locale via `locale.getLocale().active` and subscribes with `locale.subscribe`. Switching languages updates a store `localeRevision` and re-renders immediately without reloading. Older DSH versions without subscribe still work.
-- `zh*` selects Chinese; `en*` and every other DSH UI language fall back consistently to English. Only when no active DSH locale exists (standalone tests or older hosts) does it consult `navigator.language`. This prevents DSH settings such as `ja` or `de` from being overridden by a Chinese browser.
-- The plugin error boundary uses the same `L` helper, removing a hard-coded Chinese fallback.
-- Plugin metadata is supplied for all eight built-in DSH locale identifiers: `zh`, `en`, `ja`, `es`, `fr`, `de`, `ru`, `pt`. `test/i18n.test.mjs` validates every `meta.title/description`, forbids zero-width spaces and BOMs, requires distinct titles and checks locale export/package inclusion.
-- Adding metadata: create `locale/<id>.json` with `meta.title/description` and add it to the test list. Adding a **runtime** language requires extending `normalizeUiLocale` and the `L(zh,en)` branches/dictionary; full runtime support beyond zh/en is not claimed yet.
-
-### Release and verification workflow
-
-1. Change files inside the plugin workspace, bump the candidate version in `package.json`, and keep `repository.url`, `dsh.bundle.patch`, `exports` and `files` complete.
-2. Update `docs/release-notes-vX.Y.Z.md` (Simplified Chinese, first section `## 更新内容`, final section `## 安装`) and version history here.
-3. Run `npm run check` and `npm test`; rerun the full suite under the isolated Node 24 runtime in `D:\DeepSeek Harness\VENV\0.4.0` (DSH `0.4.0-rc.1`) and `D:\DeepSeek Harness\VENV\0.3.0` (DSH `0.3.0-rc.5`).
-4. Run `npm pack` outside the repository; inspect file list, hash, version and notes. Install through the isolated CLI into both version slots and verify `plugin list`, installed file hashes, profile dependency and `--dump-config`.
-5. Produce one candidate archive under workspace `dist/` (tgz, Chinese verification notes, SHA256SUMS) and hand it to the user for real-machine verification. **Do not commit, push or publish before explicit user confirmation.**
-6. Once verified and authorized: finalize notes and publish **GitHub Release (main, tag, asset) → npm (verify latest and repository.url) → awesome-dsh-plugin market PR (local check, edit only the entry YAML, confirm all CI checks pass)**.
-
-The local user skill `dsh-plugin-release` and `AGENTS.md` define the detailed rules. Historical notes: `docs/release-notes-v0.4.5.md`, `docs/release-notes-v0.4.6.md`, `docs/release-notes-v0.4.7.md`, `docs/release-notes-v0.4.8.md`.
-
-### Compatibility and known boundaries
-
-- DSH 0.3.x/0.4.x JSONL backends (including zstd) are supported. Optional SQLite or other backends are rejected explicitly for writes.
-- Data movement follows workspace ID plus member directory. Sessions misassigned by older versions, extra directories, or stranded subagent contexts are not automatically moved/deleted at startup; move them by workspace ID or restore again from a verified backup. Directory restore in v0.4.7 restores only the missing workspace's own main directory and does not rebuild extra non-main directories automatically.
-- Merge and manual import dialogs still select their destination workspace by path; sync backup/restore uses workspace identity. Use the Move dialog to choose a workspace ID when owners share a directory.
-- Stopping running sessions and releasing idle holds are destructive actions that require user confirmation. Handles held by another process are never released automatically.
-- Full runtime UI languages are zh/en; metadata covers other DSH locales and the panel falls back to English for them.
-
-### Version history
-
-- **v0.4.8 (released 2026-12-29)**: runtime i18n follows live DSH locale changes and deterministic fallback for unsupported locales; localized error boundary; adds Japanese, Spanish, French, German, Russian and Portuguese metadata; bilingual Chinese-first README limited to features/build/install; new bilingual Development.md with history and development workflow; `npm test` auto-discovery.
-- **v0.4.7 (released 2026-12-29)**: sync backups record `workspaceId`, title and independent workspace manifests; restore resolves archived identity so shared main directories are not misattributed; on DSH 0.4, a missing workspace is created in a private temporary directory and then assigned the shared main directory instead of reusing/renaming an existing workspace; polluted legacy environment tables are sanitized and only the workspace's own directories are restored; the next backup repairs polluted/stale manifests without repacking unchanged logs. Verified on machine B with only the default workspace and no sessions.
-- **v0.4.6 (released 2026-12-29)**: non-running live sessions show Held and can release their write handles after confirmation; merges reassign the last owned Agent Teams task board to the new session ID so Shared tasks stay visible; DSH 0.4 multi-directory/shared-directory moves select workspace ID plus member directory and allow moving to another directory in the same workspace; moving a root cascades through all subagent and side contexts, and moving an already-placed root again finishes stranded contexts. DSH 0.3 remains supported.
-- **v0.4.5**: manual stop for running regular sessions (second confirmation, cancel, await idle, release); conservative startup detection and repair of DSH 0.4 misbucketed logs with per-file backups and unchanged event bodies. See `docs/release-notes-v0.4.5.md`.
-- **v0.4.4**: subagent sessions included in current-view Select all and selection model; deleting a regular parent always clears its full subagent/side tree, verifies and compensates registry leftovers; orphaned subagents can be deleted; merge/move/archive act on regular sessions only.
-- **v0.4.3**: merges preserve change-request tools/bindings, subagent catalogs, timeline plugin records, goals/todos/approvals and other persistent panel metadata and tool results, not only chat text.
-- **v0.4.2**: untitled subagent contexts are no longer excluded from sync backups; identity, parent attribution and content are kept. Subagents are collapsed by default with a reveal switch. DSH 0.4.0-alpha.2 adaptation.
-- **v0.4.1**: official DSH 0.3.x and 0.4.x support. Export/sync write the common new archive format; import/restore/merge convert for the destination DSH. Bidirectional migration between 0.3 and 0.4 includes workspace v3 environments and `environment/change` remapping.
-- **v0.4.0**: first support for DSH 0.4 sync backup/restore plus subagent identity, workspace models and compatibility layers; later superseded prerelease limits by v0.4.1.
-- **v0.3.x**: from v0.3.3 startup automatically repairs duplicate workspace accounting. Earlier releases progressively added OneDrive/Git sync, merge, draft rescue, title/pin/order sync, archiving, view preferences and subagent context handling.
-- **v0.2.x**: introduced pinned sidebar entry, bulk management, context menus, sync and preference protection.
-
-### Detailed notes for v0.4.6–v0.4.8
-
-This appendix preserves the root causes, implementation mechanics, real-data evidence, compatibility boundaries and verification records moved out of the shortened release notes.
-
-#### v0.4.8 — Internationalization and bilingual documentation
-
-- **Runtime locale resolution and live switching**: the old implementation could consult the browser language and force a non-Chinese DSH interface back to Chinese. The active DSH `locale` now takes precedence: `zh*` selects Simplified Chinese; `en*` and every other DSH UI language fall back to English. Only hosts without an active locale consult `navigator.language`. `locale.subscribe` updates `localeRevision` in the store and re-renders immediately, while older hosts without subscribe still work. Error-boundary copy for load failures and retries uses the same `L(zh, en)` helper, removing hard-coded Chinese fallbacks.
-- **Plugin metadata for all eight DSH locales**: `locale/` now supplies `meta.title/description` for `ja`, `es`, `fr`, `de`, `ru` and `pt` in addition to `zh` and `en`. These cover plugin-manager titles and summaries only; the runtime panel remains fully translated for Simplified Chinese and English, with other interface languages falling back to English.
-- **Documentation structure**: README keeps only features, screenshots, requirements, checks/build and installation. Architecture, local development/testing, i18n maintenance, release flow, compatibility boundaries and version history moved here. The pre-restructure README is archived at `docs/legacy-readme-v0.4.7.md`. `npm test` now uses built-in test discovery for `test/*.test.mjs`; the package explicitly includes `Development.md` and every locale resource.
-- **Verification**: system Node.js 26 and isolated Node.js 24 both ran 16 test files with 141 passing and 0 failing; `npm run check` exited 0. New i18n checks cover every metadata resource and simulated locales `en-US`, `ja-JP`, `pt-BR`, `zh-Hans-CN`, fallback to English and re-render after subscription events. The candidate was installed into `VENV\0.4.0` (DSH 0.4.0-rc.1) and `VENV\0.3.0` (DSH 0.3.0-rc.5) to verify version, hashes and loaded configuration, then accepted by the user in the real app. Functionality and data formats remain those of v0.4.7.
-
-#### v0.4.7 — Cross-device restore in shared directories
-
-- **Why workspace attribution went wrong**: DSH 0.4 identifies workspaces by ID; the default environment may contain several directories and several workspaces may share a main directory. The old sync index used a hash of the main directory as `workspaceKey`; restore looked up a path and picked the first owner. `Vibe Coding` and `DeepSeek Harness`, sharing `D:\Github Library`, could therefore be confused. Their models and manifests were also stored under the same path key and overwrote one another.
-- **Real backup evidence**: the local OneDrive `Session Backup/dsh-sync/index.json` had formatVersion 2 and 126 records. `Vibe Coding` had 104 (6 roots, 98 subagent contexts) and `DeepSeek Harness` had 12 (9 roots, 3 subagent contexts), sharing `workspaceKey=fd4f67580cd6d6fe`; none of the old entries had `workspaceId`. Reading each archive's `session/manifest.json` showed the correct source identities (`Vibe Coding` `42a27536-ba2f-4473-a5f1-9ce1fe91e812`, `DeepSeek Harness` `525d74cc-130e-4f01-9565-b87850ccd0a0`). This inspection was read-only; no real backup or log was modified.
-- **Backup writes and old-data repair**: scanning records the owning `workspaceId`; manifests and models are grouped by workspace identity plus directory key. Later manifests for a shared directory use a stable `<key>-<10-char-hash>` directory, and historical path manifests of the same workspace remain separate rather than collapsing by ID. Unchanged old index entries lacking `workspaceId` only receive metadata updates; logs are not repacked. Polluted or cross-workspace manifests are compared and rewritten correctly, and stale plugin-owned manifest directories are removed.
-- **Resolving recorded identity and creating a missing workspace**: restore reads `manifest.workspace` (ID and title) from the session archive first, then index metadata. Among candidate owners of the target directory it matches ID first and then a unique title (exact before case-insensitive). Multiple same-title candidates or old packages with no discriminating identity return `target-ambiguous` instead of guessing. In DSH 0.4.0-rc.1, `WorkspaceRegistry.create/createCanonical` returns the first existing owner and ignores a new title when the directory is already occupied; the old code therefore imported into `DeepSeek Harness`. The fix creates a genuinely new workspace in an exclusive temporary directory with `registry.create(staging, title)`, then points its default environment at the archived directory with `environments.setResources`. Any failure rolls back the new workspace where possible and removes the staging directory; the original owner's ID, title, directories and accounting remain untouched. Preparation and per-session fallback share this logic.
-- **Restoring only the workspace's own directories**: a real old Vibe Coding manifest carried the DeepSeek Harness ID, four directories and a cross-workspace environment table. `setResources` replaces the list; the extra directories came from the finalize pass re-reading the polluted table. Backup now keeps only the workspace's own default environment; legacy reads sanitize manifests from sampled session archives; `prepareRestoreWorkspaces/finalizeRestoreWorkspaces` restore only that workspace's own `directories`. A missing workspace recovers only its main directory; extra non-main directories must be added by the user. Real directories are never copied, moved or deleted, and restore does not rewrite session history events.
-- **Compatibility and verification**: DSH 0.3 single-directory workspaces match by ID/title and may be created when free; if another v0.3 workspace owns the directory, import fails explicitly rather than renaming or merging. Subagents keep original IDs and parent attribution and never enter workspace accounting. Previously misassigned sessions are not rewritten automatically. System and isolated Node 24 each ran 15 files with 140 passing; `npm run check` exited 0. The 46-file package was verified in `VENV\0.4.0` (0.4.0-rc.1) and `VENV\0.3.0` (0.3.0-rc.5). A real restore on machine B with only the default workspace and no sessions passed, with correct attribution and no extra directories. The upstream report is Discussions #16859.
-
-#### v0.4.6 — Releasing holds, shared task boards and cascading moves
-
-- **Held sessions that could not be deleted while not shown as running**: DSH `running` only reflects whether an agent is executing a turn. After a turn ends or stops, the live store may still hold a live agent, published session or write handle, producing `already owned by an active write handle`. A `live` flag now separates Running, Held (not running but live) and Idle. Regular sessions get inline and context-menu release actions requiring explicit second confirmation. Running sessions use `agent.cancel({kind:'user'})` and wait for `whenIdle()`. Idle holds prefer `dispose()`, otherwise only the exact `agents`/`sessions` entries are detached; a short-lived `reserveDeletion()`/`release()` probe verifies write ownership. A still-running timeout returns `stop-timeout`; no releasable entry with the lock still held returns `stop-busy`, meaning another window or process likely owns it. Release never deletes, truncates or rewrites logs. Subagents and side contexts have no independent action. DSH 0.3 keeps only the compatibility path and was not tested for release on a real 0.3 host.
-- **Agent Teams shared tasks disappearing after merge**: the `agentTeam` projection only accepts `team/task.teamId` equal to the current root session ID, and old merges kept events without reassigning the board. The fix selects only the last source in merge order that owns a task board, rewrites its `teamId` and any root `ownerId` to the new session ID, and preserves subagent owners plus task revision/state/dependencies/description. Other sources or teams keep their original `teamId` as history, avoiding conflicting `task-1` revisions; reports expose `teamBoardDonor`. The real merged log `16b42bda-…` contained 26 `team/task` records, three belonging to final source `70cc6914-…` but still carrying the old `teamId`; an in-memory remerge reassigned those three to the new ID and left the other 23 unchanged without writing real logs. Existing merges are not repaired automatically; re-merge or perform an evidence-based targeted repair.
-- **DSH 0.4 multi-directory and shared-directory moves**: the old interface sent only a path, hid workspaces sharing the session `cwd`, and could be blocked by a stale entity `path` shadowing the current environment directories. Listing now prefers the latest default-environment resource. Move targets are `{ids,targetPath,targetWorkspaceId?}`; an explicit workspace ID is checked against its member directories, and the dialog asks for workspace then directory. Moving within one workspace updates `header.cwd` and the bucket while keeping one accounting entry. Switching between workspaces that share a directory only changes ownership. Only same-workspace/same-directory returns `already-in-workspace`; an ambiguous shared path returns `target-ambiguous`, invalid workspace/directory `target-invalid`. Read-only inspection of workspace v3 and 214 logs confirmed the ambiguity: DeepSeek Harness had four directories and Vibe Coding shared `D:\Github Library`; no log had `workspace-root/change`, and moves do not invent such history events. DSH 0.3 single-directory support branches on registry capabilities rather than hard-coded version numbers.
-- **Stranded subagent and side contexts**: `subagent`/`side` contexts are not in workspace membership accounting, live in buckets according to their own header `cwd`, and belong to a parent via `origin`/`parentSession`. The old move relocated only the root log and header, leaving dependants in the old bucket even though they could still open by ID, eventually becoming orphans if that directory disappeared. Before moving, the host now walks persistent header metadata through `parentSession` to collect every descendant with `origin==='subagent'|'side'`; ordinary forks are excluded. All nodes are preflighted together: running `session-running`, unreadable list `context-move-failed`, missing log `artifact-missing`, collision `collision` leave the whole tree untouched. Each moved context uses the same directory-relocation path, changing only header `cwd` plus registry indexes/projection cache; content and events stay unchanged and no context enters workspace accounting. Directly moving a context returns `subagent-context`. Re-moving an already placed root fills stranded descendants, returning `moved:false`, `contextsMoved>0` and per-context detail; only a fully placed tree returns already-in-workspace.
-- **Real stranded-data evidence**: read-only decoding of 214 logs found all 176 contexts in the old Vibe Coding bucket had `origin:'subagent'`: 88 under `c61e78c3-…` and 88 under `69f87c7c-…` (which also had three already in the shared bucket with the correct `cwd`); `70cc6914-…` had three more in the shared bucket with an obsolete `cwd`. Nothing is moved automatically at startup or upgrade; re-moving the corresponding already placed roots to their current workspace/directory fills the missing contexts. Real `.dsh` data was only read, never modified.
-- **Verification**: system and isolated Node 24 ran 15 files with 135 passing. New tests cover DSH 0.4 multi/shared/ambiguous/invalid targets, DSH 0.3 workspace IDs, multi-level cascading contexts, already-placed-root completion, running/unreadable/missing preflight protection and client request payloads. The package was verified in `VENV\0.4.0` (0.4.0-rc.1) and `VENV\0.3.0` (0.3.0-rc.5); the user confirmed hold release, shared tasks after merge, multi-directory moves and cascading contexts in the real app.
-
-Full historical detail remains in `docs/legacy-readme-v0.4.7.md`, archived release notes and git history.
-
-## License
 
 [MIT](LICENSE)
