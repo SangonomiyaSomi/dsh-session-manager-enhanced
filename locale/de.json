@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Erweiterter Sitzungsmanager",
+    "description": "Verwalten Sie DSH-Web-UI-Sitzungen über alle Arbeitsbereiche hinweg: verschieben, archivieren, löschen, zip/tar.gz exportieren und importieren, Sitzungen chronologisch zusammenführen, ungesendete Entwürfe wiederherstellen, verwaiste Projektions-Caches sicher entfernen und manuell oder automatisch mit Git oder OneDrive synchronisieren. Kompatibel mit DSH 0.3 und 0.4; Unteragenten-Kontexte und ihre Zuordnung bleiben bei Sicherung und Wiederherstellung erhalten."
+  }
+}

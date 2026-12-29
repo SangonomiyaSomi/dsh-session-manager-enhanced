@@ -74,7 +74,7 @@ sandbox.fetch = async function (url, init) {
 // bundle's public shape. The injected statement only reads factory bindings.
 const testableSource = source.replace(
   '    function visibleSessions(state) {',
-  '    window.__dsmeTestHooks = { visibleSessions: visibleSessions, sessionMatchesFilters: sessionMatchesFilters, initialState: initialState, store: store, sessionSelectionModel: sessionSelectionModel, selectAllIds: selectAllIds, dependentContextIds: dependentContextIds, canStopSession: canStopSession, stopSessions: stopSessions, deleteSessions: deleteSessions, StopDialog: StopDialog, workspaceDirectoryPaths: workspaceDirectoryPaths, MoveDialog: MoveDialog, moveSessions: moveSessions };\n    function visibleSessions(state) {',
+  '    window.__dsmeTestHooks = { visibleSessions: visibleSessions, sessionMatchesFilters: sessionMatchesFilters, initialState: initialState, store: store, sessionSelectionModel: sessionSelectionModel, selectAllIds: selectAllIds, dependentContextIds: dependentContextIds, canStopSession: canStopSession, stopSessions: stopSessions, deleteSessions: deleteSessions, StopDialog: StopDialog, workspaceDirectoryPaths: workspaceDirectoryPaths, MoveDialog: MoveDialog, moveSessions: moveSessions, normalizeUiLocale: normalizeUiLocale, syncLocale: syncLocale, currentUiLocale: function () { return appLocale; }, L: L };\n    function visibleSessions(state) {',
 );
 assert.notEqual(testableSource, source, 'pure session-view hooks located');
 vm.runInNewContext(testableSource, sandbox, { filename: 'lib/client.js' });
@@ -99,13 +99,27 @@ const plugin = definition.factory(requireStub);
 assert.ok(Array.isArray(plugin.inject));
 for (const service of ['slots', 'contextMenus', 'locale']) assert.ok(plugin.inject.includes(service), 'injects ' + service);
 
+let activeLocale = 'zh';
+const localeListeners = new Set();
+const localeService = {
+  getLocale() { return { active: activeLocale }; },
+  subscribe(listener) {
+    localeListeners.add(listener);
+    return () => localeListeners.delete(listener);
+  },
+};
+const notifyLocale = (next) => {
+  activeLocale = next;
+  for (const listener of [...localeListeners]) listener();
+};
+
 const ctx = {
   logger: { warn() {}, debug() {} },
   effect(fn, label) {
     const dispose = fn();
     return typeof dispose === 'function' ? dispose : () => {};
   },
-  get() { return undefined; },
+  get(name) { return name === 'locale' ? localeService : undefined; },
   slots: {
     inject(name, factory) {
       const dispose = factory();
@@ -132,6 +146,26 @@ assert.ok(slotNames.includes('main'), 'management page registered');
 assert.ok(slotNames.includes('shell.overlay'), 'overlay registered');
 assert.ok(styleElements.length === 1, 'stylesheet injected');
 assert.ok(styleElements[0].textContent.includes('.dsme-page'), 'stylesheet carries page rules');
+
+// The panel follows the active DSH locale, updates live without remounting,
+// and uses English as the deterministic fallback for unsupported UI locales.
+const i18nHooks = windowStub.__dsmeTestHooks;
+assert.equal(i18nHooks.currentUiLocale(), 'zh');
+assert.equal(localeListeners.size, 1, 'panel subscribes to DSH locale changes');
+const beforeLocaleRevision = Number(i18nHooks.store.state.localeRevision) || 0;
+notifyLocale('en-US');
+assert.equal(i18nHooks.currentUiLocale(), 'en');
+assert.equal(i18nHooks.L('中文', 'English'), 'English');
+assert.equal(i18nHooks.store.state.localeRevision, beforeLocaleRevision + 1, 'locale change triggers a fresh render state');
+notifyLocale('ja-JP');
+assert.equal(i18nHooks.currentUiLocale(), 'en', 'unsupported DSH locale falls back to English, not browser Chinese');
+notifyLocale('pt-BR');
+assert.equal(i18nHooks.currentUiLocale(), 'en');
+notifyLocale('zh-Hans-CN');
+assert.equal(i18nHooks.currentUiLocale(), 'zh');
+assert.equal(i18nHooks.normalizeUiLocale('ZH_tw'), 'zh');
+assert.equal(i18nHooks.normalizeUiLocale('en_GB'), 'en');
+assert.equal(i18nHooks.normalizeUiLocale(''), '');
 
 assert.equal(menus.length, 2);
 const sessionMenu = menus.find((menu) => menu.target === 'session');

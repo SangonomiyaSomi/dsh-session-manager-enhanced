@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Gerenciador de sessões aprimorado",
+    "description": "Gerencie sessões do DSH Web UI em todos os workspaces: mova, arquive, exclua, exporte e importe backups zip/tar.gz, mescle sessões em ordem cronológica, recupere rascunhos não enviados, limpe com segurança caches de projeção órfãos e sincronize manual ou automaticamente com Git ou OneDrive. Compatível com DSH 0.3 e 0.4; contextos de subagentes e sua vinculação são preservados no backup e na restauração."
+  }
+}

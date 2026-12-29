@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Gestor de sesiones mejorado",
+    "description": "Gestione las sesiones de DSH Web UI en todos los espacios de trabajo: mueva, archive, elimine, exporte e importe copias zip/tar.gz, fusione sesiones en orden cronológico, recupere borradores sin enviar, limpie cachés de proyección huérfanas y sincronice manual o automáticamente con Git o OneDrive. Compatible con DSH 0.3 y 0.4; conserva los contextos de subagentes y su relación con el agente principal."
+  }
+}
