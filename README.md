@@ -1,8 +1,11 @@
 # dsh-session-manager-enhanced
 
+[![npm](https://img.shields.io/npm/v/dsh-session-manager-enhanced.svg)](https://www.npmjs.com/package/dsh-session-manager-enhanced)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
 简体中文 | [English](README.en.md)
 
-用于 DeepSeek Harness（DSH）的会话管理增强插件：把所有工作区的会话集中到一处，批量移动、归档、删除、导出、导入与合并，救援尚未发送的草稿，并把会话同步到自己的 Git 仓库或 OneDrive。「增强版会话管理器」也是它在 DSH 中的显示名称。
+用于 DeepSeek Harness 的会话管理增强插件：把所有工作区的会话集中到一处，批量移动、归档、删除、导出、导入与合并，救援尚未发送的草稿，并把会话同步到自己的 Git 仓库或 OneDrive。
 
 > 版本变更记录、架构与开发流程已迁移到 [Development.md](Development.md)；本文件只介绍功能、构建与安装。
 
