@@ -147,6 +147,4 @@ dsh plugin --profile <profile> add https://github.com/SangonomiyaSomi/dsh-sessio
 ## 开发与许可
 
 - 开发、架构、i18n 维护、发布流程、兼容边界与完整版本记录：[Development.md](Development.md)
-- 历史发布说明：[docs/release-notes-v0.4.5.md](docs/release-notes-v0.4.5.md)、[docs/release-notes-v0.4.6.md](docs/release-notes-v0.4.6.md)、[docs/release-notes-v0.4.7.md](docs/release-notes-v0.4.7.md)
-- 旧版单文件 README（v0.4.7 时点）已归档到 [docs/legacy-readme-v0.4.7.md](docs/legacy-readme-v0.4.7.md)
 - 许可证：[MIT](LICENSE)

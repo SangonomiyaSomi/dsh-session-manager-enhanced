@@ -144,6 +144,4 @@ dsh plugin --profile <profile> add https://github.com/SangonomiyaSomi/dsh-sessio
 ## Development and license
 
 - Architecture, i18n maintenance, release workflow, compatibility boundaries and full version history: [Development.en.md](Development.en.md)
-- Archived release details: [docs/release-notes-v0.4.5.md](docs/release-notes-v0.4.5.md), [docs/release-notes-v0.4.6.md](docs/release-notes-v0.4.6.md), [docs/release-notes-v0.4.7.md](docs/release-notes-v0.4.7.md)
-- Previous single-file README (as of v0.4.7) is archived at [docs/legacy-readme-v0.4.7.md](docs/legacy-readme-v0.4.7.md)
 - License: [MIT](LICENSE)
