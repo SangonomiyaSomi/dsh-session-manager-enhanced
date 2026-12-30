@@ -90,7 +90,7 @@ An enhanced session-management plugin for DeepSeek Harness (DSH): brings session
 
 ## Requirements
 
-- DeepSeek Harness **0.3.x / 0.4.x**; both workspace generations are supported. Verified in isolated DSH `0.3.0-rc.5` and `0.4.0-rc.1` environments.
+- DeepSeek Harness **0.3.x / 0.4.x**; both workspace generations are supported. Stable baselines are isolated DSH `0.3.0-rc.5` and `0.4.0-rc.2`; releases on the `alpha` branch additionally adapt to DSH `0.4.1-alpha.1`.
 - Only DSH's default JSONL session backend (including zstd-compressed logs) is supported. With optional non-JSONL backends such as SQLite, file-backed management routes refuse to operate rather than risk corruption.
 - Git sync requires a working local `git`. OneDrive sync requires OneDrive installed and a dedicated subfolder under its root.
 - The plugin has no third-party runtime dependencies and needs no compiler or bundler. Tests and CLI helpers run on Node.js; this release passed on system Node.js 26 and DSH's bundled Node.js 24.
@@ -119,27 +119,27 @@ npm pack
 dsh plugin --profile <profile> add .\dsh-session-manager-enhanced-<version>.tgz
 ```
 
-Read the verification workflow in [Development.en.md](Development.en.md) before releasing. Individual release notes are under `docs/`, for example [docs/release-notes-v0.4.7.md](docs/release-notes-v0.4.7.md).
+Read the verification workflow in [Development.en.md](Development.en.md) before releasing. Alpha-branch changes are described in [docs/release-notes-v0.4.8-alpha.1.md](docs/release-notes-v0.4.8-alpha.1.md).
 
 ## Install
 
-**From DSH (recommended)**
+> Prereleases on the `alpha` branch are delivered only through GitHub prerelease assets or this repository's source verification package. They are not published to npm or the plugin marketplace. See README on `main` for stable installation.
 
-Open **Plugins** → **Add plugin** → type `dsh-session-manager-enhanced` → **Install**. A pinned sidebar entry appears after installation.
-
-**From npm into a profile**
+**From a GitHub prerelease asset**
 
 ```sh
-dsh plugin --profile <profile> add dsh-session-manager-enhanced@0.4.8
+dsh plugin --profile <profile> add https://github.com/SangonomiyaSomi/dsh-session-manager-enhanced/releases/download/v0.4.8-alpha.1/dsh-session-manager-enhanced-0.4.8-alpha.1.tgz
 ```
 
-**From a GitHub Release asset**
+**From a local tgz**
+
+Choose the local `dsh-session-manager-enhanced-0.4.8-alpha.1.tgz` from the DSH plugin page, or run:
 
 ```sh
-dsh plugin --profile <profile> add https://github.com/SangonomiyaSomi/dsh-session-manager-enhanced/releases/download/v0.4.8/dsh-session-manager-enhanced-0.4.8.tgz
+dsh plugin --profile <profile> add <local-path>\dsh-session-manager-enhanced-0.4.8-alpha.1.tgz
 ```
 
-> If a registry mirror has not yet caught up with a new release, use the explicit version or the GitHub asset URL. Update an existing installation with `dsh plugin --profile <profile> add dsh-session-manager-enhanced@<version>` and restart DSH. Back up `.dsh/sessions`, `.dsh/storages` and your sync repository first.
+Restart DSH after installing or updating. Back up `.dsh/sessions`, `.dsh/storages` and your sync repository first.
 
 ## Development and license
 

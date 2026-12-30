@@ -167,6 +167,90 @@ test('host merge: options expose usable presets and effective session presets', 
   assert.equal(byId.get('session-opt-a').workspaceId, host.registry.get(ws).id)
 })
 
+test('host merge: DSH 0.4.1 roster without Creator maps old cordis sessions to standard', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'dsme-merge-alpha-cordis-'))
+  const ws = join(root, 'ws-main')
+  await mkdir(ws, { recursive: true })
+  const host = makeHost(root, [ws], [
+    { id: 'ptc', order: 1 }, { id: 'chat', order: 2 }, { id: 'standard', order: 3 }, { id: 'minimal', order: 4 },
+  ])
+  host.services.agentPresets.defaultId = 'ptc'
+  const announced = []
+  host.services.sessionController = {
+    async resolveAgent(id) {
+      assert.ok(await stat(join(root, 'sessions', projectKey(ws), id, LOG_NAME)).then(value => value.isFile()))
+      announced.push(id)
+      return { agent: { id } }
+    },
+  }
+  t.after(async () => { await rm(root, { recursive: true, force: true }) })
+  await writeSession(root, buildSession('session-old-cordis-a', { preset: 'standard', selected: 'cordis', title: '旧创造甲', cwd: ws, turns: [{ user: '甲旧问', reply: '甲旧答' }] }))
+  await writeSession(root, buildSession('session-old-cordis-b', { preset: 'standard', selected: 'cordis', title: '旧创造乙', cwd: ws, turns: [{ user: '乙旧问', reply: '乙旧答' }] }))
+  const options = await host.call('merge/options', {})
+  assert.equal(options.status, 200)
+  assert.deepEqual(options.json.presets.map(preset => preset.id), ['ptc', 'chat', 'standard', 'minimal'])
+  const byId = new Map(options.json.sessions.map(session => [session.id, session]))
+  assert.equal(byId.get('session-old-cordis-a').agentPreset, 'standard')
+  assert.equal(byId.get('session-old-cordis-b').agentPreset, 'standard')
+  const merged = await host.call('merge', {
+    targetId: 'session-old-cordis-a',
+    sourceIds: ['session-old-cordis-b'],
+    preset: 'standard',
+    keepOriginals: true,
+    targetPath: ws,
+  })
+  assert.equal(merged.status, 200, JSON.stringify(merged.json))
+  assert.equal(merged.json.ok, true)
+  assert.equal(merged.json.session.preset, 'standard')
+  assert.equal(merged.json.report.preset, 'standard')
+  assert.equal(merged.json.runtimeSession.announced, true)
+  assert.equal(merged.json.runtimeSession.live, true)
+  assert.deepEqual(announced, [merged.json.session.id])
+  assert.deepEqual(merged.json.warnings, [])
+  const created = (await host.listLogs()).find(entry => entry.header.id === merged.json.session.id)
+  assert.ok(created)
+  assert.equal(created.header.agentPreset, 'standard')
+  assert.ok(created.events.some(event => event.type === 'agent-preset/selected' && event.data.agentPreset === 'cordis'))
+  assert.ok(created.events.some(event => event.type === 'system/message'))
+  assert.ok(created.events.some(event => event.type === 'user/message' && JSON.stringify(event.data).includes('甲旧问')))
+  assert.ok(created.events.some(event => event.type === 'user/message' && JSON.stringify(event.data).includes('乙旧问')))
+  // Even an explicit historical alias in an API request resolves to the shipped standard preset.
+  const viaAlias = await host.call('merge', {
+    targetId: 'session-old-cordis-a',
+    sourceIds: ['session-old-cordis-b'],
+    preset: 'cordis',
+    keepOriginals: true,
+    targetPath: ws,
+  })
+  assert.equal(viaAlias.status, 200, JSON.stringify(viaAlias.json))
+  assert.equal(viaAlias.json.session.preset, 'standard')
+})
+
+test('host merge: a profile that declares its own cordis keeps it distinct from standard', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'dsme-merge-custom-cordis-'))
+  const ws = join(root, 'ws-main')
+  await mkdir(ws, { recursive: true })
+  const host = makeHost(root, [ws], [{ id: 'standard', order: 1 }, { id: 'cordis', name: 'My Cordis', order: 2 }])
+  t.after(async () => { await rm(root, { recursive: true, force: true }) })
+  await writeSession(root, buildSession('session-custom-cordis-a', { preset: 'standard', selected: 'cordis', title: '自定义创造甲', cwd: ws, turns: [{ user: '自定甲', reply: '答甲' }] }))
+  await writeSession(root, buildSession('session-custom-cordis-b', { preset: 'standard', selected: 'cordis', title: '自定义创造乙', cwd: ws, turns: [{ user: '自定乙', reply: '答乙' }] }))
+  const options = await host.call('merge/options', {})
+  assert.equal(options.status, 200)
+  assert.deepEqual(options.json.presets.map(preset => preset.id), ['standard', 'cordis'])
+  assert.equal(options.json.sessions.find(session => session.id === 'session-custom-cordis-a').agentPreset, 'cordis')
+  const merged = await host.call('merge', {
+    targetId: 'session-custom-cordis-a',
+    sourceIds: ['session-custom-cordis-b'],
+    preset: 'cordis',
+    keepOriginals: true,
+    targetPath: ws,
+  })
+  assert.equal(merged.status, 200, JSON.stringify(merged.json))
+  assert.equal(merged.json.session.preset, 'cordis')
+  const created = (await host.listLogs()).find(entry => entry.header.id === merged.json.session.id)
+  assert.equal(created.header.agentPreset, 'cordis')
+})
+
 test('host merge: writes a new zstd session, registers it and keeps originals by default', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'dsme-merge-write-'))
   const wsA = join(root, 'ws-a')

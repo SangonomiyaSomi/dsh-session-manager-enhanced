@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mergeLogs, prepareSegment, trailingFailureCut, sourceStartOf, effectivePresetOf, sessionTimeRange, timeRangesOverlap } from '../lib/merge.js';
+import { mergeLogs, prepareSegment, trailingFailureCut, sourceStartOf, effectivePresetOf, resolvePresetId, presetCompatibility, sessionTimeRange, timeRangesOverlap } from '../lib/merge.js';
 
 const CWD = 'D:\\Workspace\\Demo';
 
@@ -684,4 +684,58 @@ test('merge: the selected preset must be recorded by a participating session', (
   const ptc = makeSession('session-B', { preset: 'ops-ptc', turns: [{ user: 'hello-B', reply: 'hi-B' }] });
   assert.throws(() => merge({ target: standard, sources: [ptc], preset: 'chat' }), /no compatible initial system prompt/);
   assert.throws(() => merge({ target: ptc, sources: [standard], preset: 'cordis' }), /no compatible initial system prompt/);
+});
+
+test('merge: DSH 0.4.1 historical cordis segments resolve to standard only through the declared alias', () => {
+  const aliases = { cordis: 'standard' };
+  assert.equal(resolvePresetId('cordis', aliases), 'standard');
+  assert.equal(resolvePresetId('standard', aliases), 'standard');
+  assert.equal(resolvePresetId('chat', aliases), 'chat');
+  assert.equal(resolvePresetId('cordis', {}), 'cordis');
+  const oldCordis = makeSession('session-old-cordis', {
+    preset: 'standard', selected: 'cordis', title: '旧创造会话',
+    turns: [{ user: 'old-cordis-q', reply: 'old-cordis-a' }],
+  });
+  const oldStandard = makeSession('session-old-standard', {
+    preset: 'standard', title: '旧传统会话',
+    turns: [{ user: 'old-std-q', reply: 'old-std-a' }],
+  });
+  assert.equal(presetCompatibility(oldCordis.header, oldCordis.events, 'standard', aliases).compatible, true);
+  assert.equal(presetCompatibility(oldCordis.header, oldCordis.events, 'standard').compatible, false);
+  const result = mergeLogs({
+    target: oldStandard, sources: [oldCordis], preset: 'cordis', presetAliases: aliases,
+    newId: 'session-merged-test', cwd: CWD, createdAt: Date.now() + 1_000_000, now: Date.now() + 1_000_000,
+  });
+  assert.equal(result.header.agentPreset, 'standard');
+  assert.equal(result.report.preset, 'standard');
+  assert.deepEqual(audit(result).problems, []);
+  const segments = new Map(result.report.segments.map(segment => [segment.id, segment]));
+  assert.equal(segments.get('session-old-cordis').sourcePreset, 'standard');
+  assert.equal(segments.get('session-old-cordis').compatible, true);
+  // The historical Creator selection is not treated as a foreign preset and
+  // its original system prompt remains available when it is the head donor.
+  const oldOnly = makeSession('session-old-only', {
+    preset: 'standard', selected: 'cordis', turns: [{ user: 'q-old', reply: 'a-old' }],
+  });
+  const oldOnlySource = makeSession('session-old-only-source', {
+    preset: 'standard', selected: 'cordis', turns: [{ user: 'q-old-2', reply: 'a-old-2' }],
+  });
+  const oldOnlyResult = mergeLogs({
+    target: oldOnly, sources: [oldOnlySource], preset: 'standard', presetAliases: aliases,
+    newId: 'session-merged-test', cwd: CWD, createdAt: Date.now() + 2_000_000, now: Date.now() + 2_000_000,
+  });
+  assert.equal(oldOnlyResult.report.headProvider, 'session-old-only');
+  assert.equal(oldOnlyResult.events.find(event => event.type === 'system/message').data.message.id, 'sys-session-old-only');
+  assert.ok(oldOnlyResult.events.some(event => event.type === 'agent-preset/selected' && event.data.agentPreset === 'cordis'));
+  assert.deepEqual(audit(oldOnlyResult).problems, []);
+  // A profile with its own declared `cordis` does not receive the alias.
+  const customCordis = makeSession('session-custom-cordis', {
+    preset: 'cordis', selected: 'cordis', turns: [{ user: 'q-custom', reply: 'a-custom' }],
+  });
+  const customResult = mergeLogs({
+    target: customCordis, sources: [oldOnlySource], preset: 'cordis', presetAliases: {},
+    newId: 'session-merged-test', cwd: CWD, createdAt: Date.now() + 3_000_000, now: Date.now() + 3_000_000,
+  });
+  assert.equal(customResult.header.agentPreset, 'cordis');
+  assert.equal(customResult.report.segments.find(segment => segment.id === 'session-custom-cordis').compatible, true);
 });

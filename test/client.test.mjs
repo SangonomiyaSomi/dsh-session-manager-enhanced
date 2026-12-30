@@ -440,6 +440,8 @@ assert.ok(source.includes("canStopSession(session)"), 'row gates the Stop/Releas
 assert.ok(source.includes("postJson('stop', { ids: ids, confirm: true })"), 'client sends explicit confirmation to the host');
 assert.ok(source.includes("Badge({ tone: 'held' }, L('占用中', 'Held'))"), 'held rows render the occupied badge');
 assert.ok(source.includes("L('释放', 'Release')"), 'held rows expose the row release button');
+assert.ok(source.includes("Open this session (available while held; no need to release first)"), 'held rows keep an explicit Open action without releasing the live hold');
+assert.ok(source.includes("if (event.target.closest('button, a, select, label')) return;"), 'double-click reaches the row when it starts on the checkbox or plain row content, while real buttons keep their own behavior');
 assert.ok(source.includes("L('释放被占用的会话…', 'Release held session…')"), 'held menu uses release wording');
 assert.ok(source.includes("L('释放会话占用（若被锁）…', 'Release session hold (if locked)…')"), 'other ordinary rows keep the recovery release entry');
 

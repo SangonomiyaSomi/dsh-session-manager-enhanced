@@ -93,7 +93,7 @@
 
 ## 环境要求
 
-- DeepSeek Harness **0.3.x / 0.4.x**，插件同时兼容两代工作区模型。已在 DSH `0.3.0-rc.5`、`0.4.0-rc.1` 隔离环境验证。
+- DeepSeek Harness **0.3.x / 0.4.x**，插件同时兼容两代工作区模型。稳定基线为 DSH `0.3.0-rc.5`、`0.4.0-rc.2`；`alpha` 分支版本另行适配并验证 DSH `0.4.1-alpha.1`。
 - 仅支持 DSH 默认的 JSONL 会话存储后端（含 zstd 压缩日志）；启用可选 SQLite 等非 JSONL 后端时，涉及会话文件的读取与管理操作会被拒绝，避免损坏数据。
 - Git 同步需要本机有可用的 `git`；OneDrive 同步需要本机安装 OneDrive 并使用 OneDrive 根目录内的专用子文件夹。
 - 插件本身没有第三方运行时依赖，不需要编译或打包器。测试与命令行工具使用 Node.js；本版在系统 Node.js 26 与 DSH 隔离运行时 Node.js 24 上通过全部测试。
@@ -122,27 +122,27 @@ npm pack
 dsh plugin --profile <profile> add .\dsh-session-manager-enhanced-<version>.tgz
 ```
 
-发布前请阅读 [Development.md](Development.md) 的验证流程；不同版本变更见 [docs/release-notes-v0.4.7.md](docs/release-notes-v0.4.7.md) 等发布说明。
+发布前请阅读 [Development.md](Development.md) 的验证流程；alpha 分支变更见 [docs/release-notes-v0.4.8-alpha.1.md](docs/release-notes-v0.4.8-alpha.1.md)。
 
 ## 安装
 
-**在 DSH 中安装（推荐）**
+> `alpha` 分支的预发布版本仅通过 GitHub 预发布附件或本仓库源码验证包提供，不发布到 npm 或插件市场。稳定版安装方式请参见 `main` 分支的 README。
 
-打开「插件页」→ 点击「添加插件」→ 输入 `dsh-session-manager-enhanced` → 点击「安装」。安装后侧栏会出现固定入口。
-
-**通过 npm 安装到指定 profile**
+**通过 GitHub 预发布附件安装**
 
 ```sh
-dsh plugin --profile <profile> add dsh-session-manager-enhanced@0.4.8
+dsh plugin --profile <profile> add https://github.com/SangonomiyaSomi/dsh-session-manager-enhanced/releases/download/v0.4.8-alpha.1/dsh-session-manager-enhanced-0.4.8-alpha.1.tgz
 ```
 
-**通过 GitHub Release 附件安装**
+**从本地 tgz 安装**
+
+在 DSH 插件页选择本地 `dsh-session-manager-enhanced-0.4.8-alpha.1.tgz`，或执行：
 
 ```sh
-dsh plugin --profile <profile> add https://github.com/SangonomiyaSomi/dsh-session-manager-enhanced/releases/download/v0.4.8/dsh-session-manager-enhanced-0.4.8.tgz
+dsh plugin --profile <profile> add <本地路径>\dsh-session-manager-enhanced-0.4.8-alpha.1.tgz
 ```
 
-> 如果镜像源尚未同步刚发布的版本，请使用带明确版本号或 GitHub 附件地址；更新已有安装可用 `dsh plugin --profile <profile> add dsh-session-manager-enhanced@<version>`，然后重启 DSH。升级前建议备份 `.dsh/sessions`、`.dsh/storages` 与同步备份目录。
+安装或更新后重启 DSH。升级前建议备份 `.dsh/sessions`、`.dsh/storages` 与同步备份目录。
 
 ## 开发与许可
 

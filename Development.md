@@ -46,17 +46,20 @@ npm pack        # 生成候选 tgz（文件清单由 package.json files 控制�
 ### 发布与验证流程
 
 1. 在插件工作区内修改，递增 `package.json` 的待发布版本，保持 `repository.url`、`dsh.bundle.patch`、`exports`、`files` 完整。
-2. 更新 `docs/release-notes-vX.Y.Z.md`（简体中文，首节 `## 更新内容`，末尾 `## 安装`）与 `Development.md` 的版本记录。
-3. 运行 `npm run check`、`npm test`；在 `D:\DeepSeek Harness\VENV\0.4.0`（DSH `0.4.0-rc.1`，隔离 Node 24）与 `D:\DeepSeek Harness\VENV\0.3.0`（DSH `0.3.0-rc.5`）重新运行全量测试。
+2. 更新 `docs/release-notes-vX.Y.Z.md`（简体中文，首节 `## 更新内容`，末尾 `## 安装`）与 `Development.md` 的版本记录；`alpha` 分支版本沿用该命名并在版本号中保留预发布标签。
+3. 运行 `npm run check`、`npm test`；在目标版本槽与较旧兼容基线槽分别运行全量测试。alpha 分支使用 `D:\DeepSeek Harness\VENV\0.4.1`（DSH `0.4.1-alpha.1`，隔离 Node 24）、`D:\DeepSeek Harness\VENV\0.4.0`（DSH `0.4.0-rc.2`）与 `D:\DeepSeek Harness\VENV\0.3.0`（DSH `0.3.0-rc.5`）核对。
 4. 在仓库外 `npm pack`，检查文件清单、哈希、版本与发布说明；通过隔离 CLI 安装到两个版本槽，核对 `plugin list`、安装文件哈希、profile 依赖及 `--dump-config`。
 5. 在工作区 `dist/` 生成唯一候选验证包（含 tgz、中文验证说明、SHA256SUMS），交付用户实机验证。**未获实机确认前不提交、不推送、不发布。**
-6. 用户实机确认并授权后，定稿说明，按 **GitHub Release（推 main、标签、附件）→ npm（核验 latest 与 repository.url）→ awesome-dsh-plugin 市场 PR（自检、仅改条目 YAML、确认 CI 全部通过）** 顺序发布。
+6. 用户实机确认并授权后，定稿说明。稳定版按 GitHub Release（main、标签、附件）→ npm（latest）→ 市场 PR 发布；`alpha` 分支的测试版按用户当前约定**仅发布到 `alpha` 分支与 GitHub Prerelease（带 tgz 附件）**，不发布 npm（连 `alpha` dist-tag 也不发布），也不提交插件市场更新；除非用户对某个版本另行明确授权。
 
-更详细规则由本机用户技能 `dsh-plugin-release` 与 `AGENTS.md` 约束。历史发布说明见 `docs/release-notes-v0.4.5.md`、`docs/release-notes-v0.4.6.md`、`docs/release-notes-v0.4.7.md`、`docs/release-notes-v0.4.8.md`。
+更详细规则由本机用户技能 `dsh-plugin-release` 与 `AGENTS.md` 约束。alpha 分支当前发布说明见 `docs/release-notes-v0.4.8-alpha.1.md`；更早版本的发布说明保存在 Git 历史与 GitHub Releases。
 
 ### 兼容与已知边界
 
 - 支持 DSH 0.3.x、0.4.x 的 JSONL 会话后端（含 zstd）；可选 SQLite 等后端不在支持范围，写操作明确拒绝。
+- **DSH 0.4.1-alpha.1 的预设变化**：新版本移除内置 `cordis` 声明、把 `standard` 标为 `legacy`（UI 称传统模式）、`minimal` 标为隐藏，并默认使用 `ptc`（智能体模式）。已有标准、极简、聊天、PTC、创造会话仍由 DSH 本体按其记录迁移续聊，原权限预设、沙箱模式与审批策略保留。插件的合并逻辑只读取注册表声明的预设；当注册表未声明 `cordis` 但声明了 `standard` 时，把历史 `cordis` 规范为 `standard` 再提供选项、检查兼容性及生成合并日志，同时保留历史选择事件供新版本按别名解析。如果配置自行声明了 `cordis`，则按独立预设处理，不做别名替换。`agentPresets.recompose` 在 0.4.1 已移除，插件不调用该接口；合并管理只读取列表元数据。
+- **经用户实机确认的模式边界**：旧标准 → 新传统模式；聊天模式不变，但需在设置中开启后才可供默认选择；旧 PTC → 新智能体模式，且为新版本默认；旧极简会话仍可打开、合并，但不能新建极简会话；旧创造会话合并到传统模式并按传统模式处理，且不能新建旧创造会话。这些由 DSH 本体迁移与限制处理，插件不伪造可新建入口。**本版不做 `minimal`/`cordis` 的跨版本数据格式转换**；只有未来 DSH 彻底从代码中移除这些预设、导致旧日志无法打开时，再在导出/导入与备份/还原中增加旧预设转换。届时应保留原始日志与可回退路径，不静默改写。
+- **合并结果的运行时注册与打开**：DSH 0.4.1 的 Web 客户端由 `sessionController` 的 `api-session/added`/`api-session/removed` 事件维护会话目录，不再像旧版那样在打开时直接接纳磁盘上的新 ID。只写合并日志、更新工作区账目会让插件列表看到新行，但点击打开报 `sessions.retain: unknown session`。现在写盘并 `attachSession` 后，宿主通过公开的 `sessionController.resolveAgent(newId)` 让 DSH 自己恢复并发布新 Session/Agent（等同普通创建/分叉的通告）；结果在响应的 `runtimeSession` 中报告，无法通告时保留文件并在 `warnings` 明示。旧版宿主没有该控制器时保持原行为。恢复出的会话是 live 的，因此管理器中可能先显示「占用中」，空闲后可显式释放；不会自动删除或释放。管理行在「占用中」旁始终保留显式「打开」按钮，不需要先释放；双击行的普通内容或复选框也会打开会话，只有真正的按钮/链接/下拉/标签保留自己的点击行为，避免双击复选框时无响应。
 - 数据移动遵循“工作区 ID + 成员目录”。旧版本造成的错归会话、错加目录、遗留子上下文不会在启动时自动迁移或删除；可在管理器中按工作区 ID 移动，或确认备份后重新还原。v0.4.7 的目录恢复只还原缺失工作区自身的主目录，不自动重建额外非主目录。
 - 合并与手动导入对话框的目标工作区选择仍沿用路径匹配；同步备份/还原使用工作区身份。若共享目录下需要区分，移动对话框可指定工作区 ID。
 - 停止运行中会话、释放空闲占用都是有损操作，必须由用户确认；不会自动停止或释放其他进程的写句柄。
@@ -64,6 +67,7 @@ npm pack        # 生成候选 tgz（文件清单由 package.json files 控制�
 
 ### 版本记录
 
+- **v0.4.8-alpha.1（alpha 分支测试版）**：适配 DSH `0.4.1-alpha.1` 的 Agent 预设模型与合并结果运行时注册；旧「创造模式」`cordis` 会话在未声明自定义 `cordis` 的新版本中按 `standard` 合并并保留其历史环境与系统提示；配置文件自定义 `cordis` 时保持独立。真实本地 Qwen GUI 验证五种旧预设（标准、PTC、极简、聊天、创造）均可迁移并续聊，权限/沙箱/审批保持 `workspace-write` / `ask`；五条旧会话实际合并后可在 GUI 中打开并完成第六轮续聊。占用中的行提供显式「打开」按钮，双击行含复选框也可打开。系统 Node.js 26 与隔离 Node.js 24 均运行 144 项测试并全部通过。
 - **v0.4.8（2026-12-29 发布）**：运行时 i18n 跟随 DSH 实时切换并修复非支持语言回退；错误边界本地化；新增日/西/法/德/俄/葡插件元数据；README 重写为仅保留功能/构建/安装的双语文档（现拆分为 `README.md` / `README.en.md`）；新增双语 Development 文档（现拆分为 `Development.md` / `Development.en.md`），迁入版本记录与开发流程；`npm test` 改为自动发现。
 - **v0.4.7（2026-12-29 发布）**：同步备份记录 `workspaceId`、标题和独立工作区清单；还原按归档身份选择工作区，共享主目录不再误归；DSH 0.4 缺少工作区时先以独占临时目录新建再设置共享主目录，避免复用/改名已有工作区；清洗旧备份夹带的环境表，只恢复自身目录；下一次备份会修复污染/陈旧清单且不重压未变日志。已实机验收 B 机仅默认工作区、无会话时批量还原正确。
 - **v0.4.6（2026-12-29 发布）**：未运行但仍 live 的会话显示「占用中」并支持确认后释放写句柄；合并把最后自有任务板重归属到新会话 ID，修复 Agent Teams 共享任务不显示；DSH 0.4 多目录/共享目录移动改为工作区 ID + 成员目录，允许同工作区换目录；移动根会话级联迁移全部子智能体和侧聊上下文，已就位根可再次移动补齐。同时继续兼容 DSH 0.3。
