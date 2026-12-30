@@ -122,7 +122,7 @@ npm pack
 dsh plugin --profile <profile> add .\dsh-session-manager-enhanced-<version>.tgz
 ```
 
-发布前请阅读 [Development.md](Development.md) 的验证流程；alpha 分支变更见 [docs/release-notes-v0.4.8-alpha.1.md](docs/release-notes-v0.4.8-alpha.1.md)。
+发布前请阅读 [Development.md](Development.md) 的验证流程；alpha 分支变更见 [docs/release-notes-v0.4.9-alpha.1.md](docs/release-notes-v0.4.9-alpha.1.md)。
 
 ## 安装
 
@@ -131,15 +131,15 @@ dsh plugin --profile <profile> add .\dsh-session-manager-enhanced-<version>.tgz
 **通过 GitHub 预发布附件安装**
 
 ```sh
-dsh plugin --profile <profile> add https://github.com/SangonomiyaSomi/dsh-session-manager-enhanced/releases/download/v0.4.8-alpha.1/dsh-session-manager-enhanced-0.4.8-alpha.1.tgz
+dsh plugin --profile <profile> add https://github.com/SangonomiyaSomi/dsh-session-manager-enhanced/releases/download/v0.4.9-alpha.1/dsh-session-manager-enhanced-0.4.9-alpha.1.tgz
 ```
 
 **从本地 tgz 安装**
 
-在 DSH 插件页选择本地 `dsh-session-manager-enhanced-0.4.8-alpha.1.tgz`，或执行：
+在 DSH 插件页选择本地 `dsh-session-manager-enhanced-0.4.9-alpha.1.tgz`，或执行：
 
 ```sh
-dsh plugin --profile <profile> add <本地路径>\dsh-session-manager-enhanced-0.4.8-alpha.1.tgz
+dsh plugin --profile <profile> add <本地路径>\dsh-session-manager-enhanced-0.4.9-alpha.1.tgz
 ```
 
 安装或更新后重启 DSH。升级前建议备份 `.dsh/sessions`、`.dsh/storages` 与同步备份目录。

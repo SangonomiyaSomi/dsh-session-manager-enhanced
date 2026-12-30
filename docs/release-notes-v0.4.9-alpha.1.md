@@ -1,4 +1,4 @@
-# v0.4.8-alpha.1
+# v0.4.9-alpha.1
 
 面向 DeepSeek Harness `0.4.1-alpha.1` 的预发布测试版，发布在 `alpha` 分支。功能基于稳定版 v0.4.8，并适配新版本的模式与会话合并流程。
 
@@ -21,8 +21,8 @@
 - 本版不转换会话数据格式。仅当未来 `minimal`、`cordis` 预设彻底从 DSH 代码中移除、新版本无法再打开旧会话时，再考虑在导出/导入、备份/还原中做兼容转换。仅支持默认 JSONL 会话存储后端。
 
 ## 安装
-- 在 DSH 中：打开「插件页」 → 点击「添加插件」 → 选择本地 `dsh-session-manager-enhanced-0.4.8-alpha.1.tgz`。
+- 在 DSH 中：打开「插件页」 → 点击「添加插件」 → 选择本地 `dsh-session-manager-enhanced-0.4.9-alpha.1.tgz`。
 - 在 PowerShell 通过 GitHub 预发布附件安装：
   ```sh
-  dsh plugin --profile <profile> add https://github.com/SangonomiyaSomi/dsh-session-manager-enhanced/releases/download/v0.4.8-alpha.1/dsh-session-manager-enhanced-0.4.8-alpha.1.tgz
+  dsh plugin --profile <profile> add https://github.com/SangonomiyaSomi/dsh-session-manager-enhanced/releases/download/v0.4.9-alpha.1/dsh-session-manager-enhanced-0.4.9-alpha.1.tgz
   ```

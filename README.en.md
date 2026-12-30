@@ -119,7 +119,7 @@ npm pack
 dsh plugin --profile <profile> add .\dsh-session-manager-enhanced-<version>.tgz
 ```
 
-Read the verification workflow in [Development.en.md](Development.en.md) before releasing. Alpha-branch changes are described in [docs/release-notes-v0.4.8-alpha.1.md](docs/release-notes-v0.4.8-alpha.1.md).
+Read the verification workflow in [Development.en.md](Development.en.md) before releasing. Alpha-branch changes are described in [docs/release-notes-v0.4.9-alpha.1.md](docs/release-notes-v0.4.9-alpha.1.md).
 
 ## Install
 
@@ -128,15 +128,15 @@ Read the verification workflow in [Development.en.md](Development.en.md) before 
 **From a GitHub prerelease asset**
 
 ```sh
-dsh plugin --profile <profile> add https://github.com/SangonomiyaSomi/dsh-session-manager-enhanced/releases/download/v0.4.8-alpha.1/dsh-session-manager-enhanced-0.4.8-alpha.1.tgz
+dsh plugin --profile <profile> add https://github.com/SangonomiyaSomi/dsh-session-manager-enhanced/releases/download/v0.4.9-alpha.1/dsh-session-manager-enhanced-0.4.9-alpha.1.tgz
 ```
 
 **From a local tgz**
 
-Choose the local `dsh-session-manager-enhanced-0.4.8-alpha.1.tgz` from the DSH plugin page, or run:
+Choose the local `dsh-session-manager-enhanced-0.4.9-alpha.1.tgz` from the DSH plugin page, or run:
 
 ```sh
-dsh plugin --profile <profile> add <local-path>\dsh-session-manager-enhanced-0.4.8-alpha.1.tgz
+dsh plugin --profile <profile> add <local-path>\dsh-session-manager-enhanced-0.4.9-alpha.1.tgz
 ```
 
 Restart DSH after installing or updating. Back up `.dsh/sessions`, `.dsh/storages` and your sync repository first.
