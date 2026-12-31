@@ -76,6 +76,37 @@ npm pack        # 生成候选 tgz（文件清单由 package.json files 控制�
 - **v0.3.x**：v0.3.3 起启动时自动修复重复工作区记账；此前版本逐步引入 OneDrive/Git 同步、合并、草稿救援、标题/置顶/排序同步、归档、视图偏好与子智能体上下文处理。
 - **v0.2.x**：引入固定侧栏入口、批量管理、右键菜单、同步与偏好保护等基础能力。
 
+### v0.4.6～v0.4.8 详细记录
+
+本节保留从精简发布说明迁出的根因、实现机制、真实数据证据、兼容边界与验证记录。
+
+#### v0.4.8 — 国际化与双语文档
+
+- **运行时语言解析与实时切换**：旧实现可能参考浏览器语言，使非中文 DSH 界面误回退到中文；现在以 DSH `locale` 的 active locale 为准：`zh*` 使用简体中文，`en*` 及其他 DSH 界面语言统一回退英文，只有没有宿主 locale 时才参考 `navigator.language`。通过 `locale.subscribe` 更新 store 的 `localeRevision` 并立即重渲染，旧版没有订阅接口时仍可使用。加载失败/重试等错误边界也改用同一 `L(zh, en)` 助手，不再出现硬编码中文回退。
+- **插件元数据覆盖 8 种 DSH 语言**：在 `locale/` 原有 `zh`、`en` 基础上新增 `ja`、`es`、`fr`、`de`、`ru`、`pt` 的 `meta.title/description`。这些只覆盖插件管理器的标题与简介；运行时面板仍完整支持简体中文与英文，其他界面语言回退英文。
+- **文档结构**：README 只保留功能、截图、环境要求、构建检查与安装；架构、开发测试、i18n 维护、发布流程、兼容边界和版本记录迁入 Development。中文与英文分别维护：`README.md` / `README.en.md` 与 `Development.md` / `Development.en.md`，各自使用本语言文字并提供语言切换链接。重构前 README 归档为 `docs/legacy-readme-v0.4.7.md`。`npm test` 改为内置测试运行器自动发现 `test/*.test.mjs`；发布包显式包含中英文 README、Development 与全部 locale 资源。
+- **验证**：系统 Node.js 26 与隔离运行时 Node.js 24 均运行 16 个测试文件、141 项通过、0 失败；`npm run check` 退出 0。新增 i18n 元数据校验，并覆盖 `en-US`、`ja-JP`、`pt-BR`、`zh-Hans-CN` 切换、稳定回退英文和订阅后重渲染。候选安装到 `VENV\0.4.0`（DSH 0.4.0-rc.1）与 `VENV\0.3.0`（DSH 0.3.0-rc.5）核对版本、文件哈希与加载配置；用户实机验收通过。功能与数据格式保持 v0.4.7。
+
+#### v0.4.7 — 共享目录跨设备还原
+
+- **工作区归属错配的根因**：DSH 0.4 工作区由 ID 标识，默认环境可含多个目录，多个工作区也可共享主目录。旧同步索引以主目录路径哈希作为 `workspaceKey`，还原靠路径反查并取第一个匹配项，因此共享同一主目录的 `Vibe Coding` 与 `DeepSeek Harness` 会被错配；旧版还把两者模型和清单写在同一路径键下，导致互相覆盖。
+- **真实备份证据**：本机 OneDrive `Session Backup/dsh-sync/index.json` 为 formatVersion 2，共 126 条；其中 `Vibe Coding` 104 条（6 根、98 子智能体上下文）、`DeepSeek Harness` 12 条（9 根、3 子智能体上下文）共用 `workspaceKey=fd4f67580cd6d6fe`，所有旧记录都无 `workspaceId`。但逐条读取归档内 `session/manifest.json` 可确认来源身份正确（Vibe Coding `42a27536-ba2f-4473-a5f1-9ce1fe91e812`，DeepSeek Harness `525d74cc-130e-4f01-9565-b87850ccd0a0`）。核对仅只读，未改真实备份或日志。
+- **备份写入与旧数据修补**：扫描时写入所属 `workspaceId`；备份按“工作区身份 + 目录键”保存模型和清单，共享目录的后续清单使用稳定的 `<key>-<哈希前10位>` 目录；同一工作区的历史路径清单分别保留，不因 ID 相同而折叠。旧索引中未变化但缺 `workspaceId` 的条目只补写元数据、不重压会话归档；清单被旧版写坏或夹带其他环境时，会比较并重写正确清单，同时清理本插件产生的陈旧清单。
+- **还原解析身份与缺失工作区**：优先读会话归档 `manifest.workspace` 的 ID/标题，其次读索引；先限定拥有目标目录的候选，再按 ID、再按唯一标题匹配（精确优先、其次大小写不敏感）。同一目录存在多个同名候选或完全无身份信息时返回 `target-ambiguous`，不猜测。DSH 0.4.0-rc.1 的 `WorkspaceRegistry.create/createCanonical` 在目标目录已被其他工作区占用时会直接返回已有工作区并忽略新标题；旧实现因此把会话导入已有 `DeepSeek Harness`。现改为先在独占临时目录 `registry.create(staging, title)`，再用 `environments.setResources` 把该新工作区的默认环境设为归档目标目录；任一步失败都会尝试回滚新工作区并清理临时目录，原所有者的 ID、标题、目录和账目不变。准备阶段与逐条导入共用该逻辑。
+- **只恢复自身目录**：真实旧 Vibe Coding 清单曾错带 DeepSeek Harness 的 ID、4 个目录和整张环境表；`setResources` 实际是替换列表，问题来自准备完成后又按污染的环境表重新覆盖目录。现在备份只保留本工作区自身默认环境；读取旧备份时抽样归档 `manifest.workspace` 清洗清单；宿主 `prepareRestoreWorkspaces/finalizeRestoreWorkspaces` 只恢复属于该工作区的 `directories`，不用其他环境反查。缺失工作区只恢复其主目录，额外非主目录需用户手动添加，插件不会复制、移动或删除真实目录。还原不会重写会话历史事件。
+- **兼容与验证**：DSH 0.3 单目录模型按 ID/标题匹配，目录未占用可创建；若目录已被其他旧版工作区占用则明确失败，不重命名或并入。子智能体保留原始 ID、父归属且不进入工作区账目；既有错归会话不会自动改写。系统与隔离 Node 24 均运行 15 个测试文件、140 项通过；`npm run check` 退出 0；发布包 46 个文件，安装到 `VENV\0.4.0`（0.4.0-rc.1）与 `VENV\0.3.0`（0.3.0-rc.5）核对通过。用户在仅有默认工作区、无会话的 B 机从旧备份实机还原通过，归属正确且不再夹带多余目录。该问题此前也反馈到上游 Discussions（#16859）。
+
+#### v0.4.6 — 占用释放、共享任务与级联移动
+
+- **未运行却无法删除的占用**：DSH 的 `running` 仅反映 Agent 是否在执行轮次，一轮结束或停止后会话仍可能挂在 live store，持有实时 Agent、已发布 Session 或写入句柄，删除时报 `already owned by an active write handle`。插件在列表响应增加 `live`，区分“运行中 / 占用中（未运行但仍 live）/ 空闲”；普通会话提供行内及右键入口，必须二次确认。运行中走既有 `agent.cancel({kind:'user'})`、等待 `whenIdle()`；空闲占用优先 `dispose()`，否则只 detach 对应 `agents`/`sessions` 条目，随后用短生命周期 `reserveDeletion()` 探测并释放，确认写所有权。仍在运行超时返回 `stop-timeout`；无可释放条目且仍被锁返回 `stop-busy`（可能由其他窗口或进程持有）。释放不删除、截断或重写日志；子智能体与侧聊不提供独立入口。DSH 0.3 仅保留兼容路径，未实机验证释放。
+- **合并后 Agent Teams 共享任务为空**：`agentTeam` 投影只接受 `team/task.teamId` 等于当前根会话 ID 的记录。旧合并保留事件却未把任务板重归属到新 ID。现在只选合并顺序中最后一个仍保留自有任务板的源会话，将其 `teamId` 及指向旧根会话的 `ownerId` 改写为新会话 ID，子智能体 owner、任务修订/状态/依赖/描述原样保留；其他来源或团队的任务保留原 `teamId` 作为历史，避免多个 `task-1` 修订冲突；报告新增 `teamBoardDonor`。真实会话 `16b42bda-…` 合并日志有 26 条 `team/task`，其中 3 条属于最后源 `70cc6914-…` 但 `teamId` 仍是旧 ID；内存重合并验证这 3 条正确改归新 ID、其余 23 条不变（仅只读，不写真实日志）。既有合并结果不自动修复，需要重新合并或有据的定向修复。
+- **DSH 0.4 多目录与共享目录移动**：旧接口只传路径并过滤与会话 `cwd` 相同的工作区；目录被修改、共享或要换同一工作区内的目录时会失败、误投或被旧实体 `path` 遮蔽最新环境目录。现在列表优先读当前默认环境的完整目录列表；移动目标为 `{ids,targetPath,targetWorkspaceId?}`，按工作区 ID 精确选择并校验目录属于该工作区；对话框先选工作区再选目录。同一工作区换目录会更新 `header.cwd` 并迁桶，账目仍只一份；共享目录跨工作区只变更归属，不重复搬日志；只有同工作区同目录才报 `already-in-workspace`；仅传共享路径有歧义返回 `target-ambiguous`，非法工作区/目录返回 `target-invalid`。本轮只读核对真实工作区 v3 与 214 条日志：`DeepSeek Harness` 默认环境 4 个目录，`Vibe Coding` 共享 `D:\Github Library`，旧路径反查确有歧义；日志中没有 `workspace-root/change`，移动不会补写历史事件。DSH 0.3 单目录兼容，按能力探测而非硬编码版本号。
+- **移动根会话遗留子智能体与侧聊**：`subagent`/`side` 上下文不写工作区成员账目，但按日志头 `cwd` 各自存桶，由 `origin`/`parentSession` 归属父会话。旧移动只搬根日志、改根 `cwd`，子上下文虽仍可按 ID 打开却继续占用旧桶甚至成孤儿。现在移动前沿持久化列表的 `parentSession` 收集所有层级 `origin==='subagent'|'side'` 后代，普通 fork 不迁移；根与依赖上下文全部预检：运行中 `session-running`、列表不可读 `context-move-failed`、缺日志 `artifact-missing`、冲突 `collision` 时整棵树原地不动。迁移对每条走同一日志目录搬桶路径，仅改头 `cwd`、索引与投影缓存，正文/事件不动，也不写工作区账目。直接移动依赖上下文返回 `subagent-context`。根已就位但仍有遗留时再次移动会补齐上下文，返回 `moved:false`、`contextsMoved>0` 与明细；全部就绪才报已在工作区。
+- **真实遗留数据证据与保护**：只读解码 214 条日志确认旧 Vibe Coding 桶中 176 个会话全为 `subagent`，其中 `c61e78c3-…` 名下 88 个、`69f87c7c-…` 名下 88 个（后者另有 3 个已在共享桶且 `cwd` 正确）；`70cc6914-…` 另有 3 个在共享桶但 `cwd` 仍旧。插件不会启动时自动搬动既有日志；用户按升级提示对已就位根会话再次移动到当前工作区/目录即可补齐。仅只读核对，未写真实 `.dsh` 数据。
+- **验证**：系统 Node 与隔离 Node 24 运行 15 个文件、135 项通过；新增 DSH 0.4 多目录/共享目录/歧义/非法目录、DSH 0.3 工作区 ID、根与多级上下文级联、已就位根补齐、运行中/列表不可读/缺日志保护及客户端请求断言。隔离槽 `VENV\0.4.0`（0.4.0-rc.1）与 `VENV\0.3.0`（0.3.0-rc.5）安装 0.4.6 核对通过；用户实机确认释放、合并共享任务、多目录移动和上下文级联正常。
+
+更早版本的完整细节保存在 `docs/legacy-readme-v0.4.7.md`、历史发布说明与 Git 历史中。
+
 ## 许可
 
 [MIT](LICENSE)
