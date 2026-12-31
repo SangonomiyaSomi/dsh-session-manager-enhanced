@@ -58,7 +58,7 @@
     "LICENSE"
   ],
   "scripts": {
-    "check": "node --check lib/host.js && node --check lib/client.js && node --check lib/merge.js && node --check lib/sync.js && node --check lib/preferences.js && node --check lib/sync-cli.js && node --check lib/log-format.js && node --check lib/startup-repair.js && node --check lib/compat.js && node --check lib/session-storage-repair.js && node --check lib/session-stop.js",
+    "check": "node --check lib/host.js && node --check lib/client.js && node --check lib/merge.js && node --check lib/sync.js && node --check lib/preferences.js && node --check lib/sync-cli.js && node --check lib/log-format.js && node --check lib/startup-repair.js && node --check lib/compat.js && node --check lib/session-storage-repair.js && node --check lib/session-stop.js && node --check lib/conversation.js",
     "test": "node --test"
   },
   "engines": {
