@@ -23,6 +23,8 @@ const documentStub = {
   removeEventListener() {},
 };
 
+let reloadCalls = 0;
+let reloadError = null;
 const windowStub = {
   __ModuleLoader__: { load(value) { definition = value; } },
   localStorage: {
@@ -36,6 +38,7 @@ const windowStub = {
   removeEventListener() {},
   setTimeout() { return 1; },
   clearTimeout() {},
+  location: { reload() { reloadCalls += 1; if (reloadError) throw reloadError; } },
 };
 
 const sandbox = {
@@ -46,9 +49,12 @@ const sandbox = {
 };
 sandbox.globalThis = sandbox;
 const fetchCalls = [];
+const queuedLists = [];
 let stopResponse = { status: 200, payload: { ok: true, results: [] } };
 let deleteResponse = { status: 200, payload: { ok: true, results: [] } };
 let moveResponse = { status: 200, payload: { ok: true, results: [] } };
+let previewResponse = { status: 200, payload: { ok: true, session: {}, preview: { readOnly: true, items: [], stats: {} } } };
+let undoResponse = { status: 200, payload: { ok: true, plan: { keptEvents: 7, target: { turn: 0 } }, session: {} } };
 sandbox.fetch = async function (url, init) {
   const body = init && typeof init.body === 'string' ? JSON.parse(init.body) : null;
   fetchCalls.push({ url: String(url), body });
@@ -63,8 +69,16 @@ sandbox.fetch = async function (url, init) {
   } else if (String(url).endsWith('/move')) {
     status = moveResponse.status;
     payload = moveResponse.payload;
+  } else if (String(url).endsWith('/preview')) {
+    status = previewResponse.status;
+    payload = previewResponse.payload;
+  } else if (String(url).endsWith('/undo')) {
+    status = undoResponse.status;
+    payload = undoResponse.payload;
   } else if (String(url).endsWith('/list')) {
-    payload = { ok: true, version: 'test', sessions: [], workspaces: [], archivedSessionIds: [], cache: null };
+    payload = queuedLists.length > 0
+      ? await queuedLists.shift()
+      : { ok: true, version: 'test', sessions: [], workspaces: [], archivedSessionIds: [], cache: null };
   } else {
     throw new Error('unexpected fetch: ' + url);
   }
@@ -74,7 +88,7 @@ sandbox.fetch = async function (url, init) {
 // bundle's public shape. The injected statement only reads factory bindings.
 const testableSource = source.replace(
   '    function visibleSessions(state) {',
-  '    window.__dsmeTestHooks = { visibleSessions: visibleSessions, sessionMatchesFilters: sessionMatchesFilters, initialState: initialState, store: store, sessionSelectionModel: sessionSelectionModel, selectAllIds: selectAllIds, dependentContextIds: dependentContextIds, canStopSession: canStopSession, stopSessions: stopSessions, deleteSessions: deleteSessions, StopDialog: StopDialog, workspaceDirectoryPaths: workspaceDirectoryPaths, MoveDialog: MoveDialog, moveSessions: moveSessions, normalizeUiLocale: normalizeUiLocale, syncLocale: syncLocale, currentUiLocale: function () { return appLocale; }, L: L };\n    function visibleSessions(state) {',
+  '    window.__dsmeTestHooks = { visibleSessions: visibleSessions, sessionMatchesFilters: sessionMatchesFilters, initialState: initialState, store: store, sessionSelectionModel: sessionSelectionModel, selectAllIds: selectAllIds, dependentContextIds: dependentContextIds, canStopSession: canStopSession, canUndoSession: canUndoSession, refresh: refresh, stopSessions: stopSessions, deleteSessions: deleteSessions, runUndo: runUndo, StopDialog: StopDialog, PreviewDialog: PreviewDialog, UndoDialog: UndoDialog, formatTimestamp: formatTimestamp, workspaceDirectoryPaths: workspaceDirectoryPaths, MoveDialog: MoveDialog, moveSessions: moveSessions, normalizeUiLocale: normalizeUiLocale, syncLocale: syncLocale, currentUiLocale: function () { return appLocale; }, L: L };\n    function visibleSessions(state) {',
 );
 assert.notEqual(testableSource, source, 'pure session-view hooks located');
 vm.runInNewContext(testableSource, sandbox, { filename: 'lib/client.js' });
@@ -146,6 +160,19 @@ assert.ok(slotNames.includes('main'), 'management page registered');
 assert.ok(slotNames.includes('shell.overlay'), 'overlay registered');
 assert.ok(styleElements.length === 1, 'stylesheet injected');
 assert.ok(styleElements[0].textContent.includes('.dsme-page'), 'stylesheet carries page rules');
+const menuIconSlots = registrations.filter((entry) => entry.spec.name === 'contextMenu.icon');
+assert.deepEqual(
+  menuIconSlots.map((entry) => entry.spec.key).sort(),
+  ['dsme.backup', 'dsme.delete', 'dsme.import', 'dsme.merge', 'dsme.move', 'dsme.preview', 'dsme.release', 'dsme.stop', 'dsme.undo'],
+  'every context-menu icon key is contributed through the official keyed icon slot',
+);
+for (const entry of menuIconSlots) {
+  const node = entry.component({ icon: { key: entry.spec.key } });
+  assert.equal(node.type, 'svg', entry.spec.key + ' renders an outline SVG');
+  assert.equal(node.props['data-dsme-icon'], entry.spec.key);
+  assert.equal(node.props.stroke, 'currentColor', entry.spec.key + ' inherits normal/danger menu colour');
+  assert.ok(node.children.length > 0 && node.children.every((child) => child.type === 'path' && typeof child.props.d === 'string'), entry.spec.key + ' has vector paths');
+}
 
 // The panel follows the active DSH locale, updates live without remounting,
 // and uses English as the deterministic fallback for unsupported UI locales.
@@ -173,8 +200,9 @@ const workspaceMenu = menus.find((menu) => menu.target === 'workspace');
 assert.ok(sessionMenu && workspaceMenu, 'both context menus registered');
 
 const sessionActions = sessionMenu.resolve({ sessionId: 'abc', displayTitle: 'Demo' });
-assert.equal(Array.from(sessionActions, (action) => action.id).join(','), 'dsme.stop,dsme.merge,dsme.move,dsme.backup,dsme.delete');
+assert.equal(Array.from(sessionActions, (action) => action.id).join(','), 'dsme.merge,dsme.move,dsme.backup,dsme.undo,dsme.stop,dsme.delete');
 for (const action of Array.from(sessionActions)) assert.equal(typeof action.run, 'function');
+assert.deepEqual(Array.from(sessionActions, (action) => action.icon && action.icon.key), ['dsme.merge', 'dsme.move', 'dsme.backup', 'dsme.undo', 'dsme.release', 'dsme.delete'], 'ordinary idle menu actions all carry icons');
 assert.ok(styleElements[0].textContent.includes('.dsme-merge-order'), 'stylesheet carries merge dialog rules');
 
 // The bulk "合并到" control sits immediately before "移动" in the action bar.
@@ -189,6 +217,7 @@ assert.ok(!source.includes('actionable'), 'the old regular-sessions-only selecti
 
 const workspaceActions = workspaceMenu.resolve({ workspaceId: 'w1', path: 'D:\\Work', displayTitle: 'Work' });
 assert.equal(Array.from(workspaceActions, (action) => action.id).join(','), 'dsme.import');
+assert.deepEqual(Array.from(workspaceActions, (action) => action.icon && action.icon.key), ['dsme.import'], 'workspace import carries an upload icon');
 
 assert.equal(sessionMenu.resolve({}).length, 0);
 assert.equal(workspaceMenu.resolve({}).length, 0);
@@ -344,6 +373,7 @@ assert.ok(source.includes('子智能体上下文将随所选父会话一并永�
 store.state = { ...selectState };
 const orphanMenu = Array.from(sessionMenu.resolve({ sessionId: selOrphanChild }));
 assert.deepEqual(orphanMenu.map((action) => action.id), ['dsme.backup', 'dsme.delete']);
+assert.deepEqual(orphanMenu.map((action) => action.icon && action.icon.key), ['dsme.backup', 'dsme.delete'], 'subagent menu keeps the same icon vocabulary');
 const orphanDelete = orphanMenu.find((action) => action.id === 'dsme.delete');
 assert.equal(orphanDelete.disabled, false, 'orphan subagent context is manually deletable from its context menu');
 assert.equal(orphanDelete.danger, true);
@@ -353,10 +383,12 @@ assert.deepEqual(Array.from(store.state.dialog.ids), [selOrphanChild]);
 store.state = { ...selectState };
 const liveChildMenu = Array.from(sessionMenu.resolve({ sessionId: selLiveChild }));
 assert.deepEqual(liveChildMenu.map((action) => action.id), ['dsme.backup', 'dsme.delete']);
+assert.deepEqual(liveChildMenu.map((action) => action.icon && action.icon.key), ['dsme.backup', 'dsme.delete']);
 assert.equal(liveChildMenu.find((action) => action.id === 'dsme.delete').disabled, true, 'a child whose parent still exists is not deleted alone');
 assert.match(liveChildMenu.find((action) => action.id === 'dsme.delete').label, /父会话/);
 const parentMenu = Array.from(sessionMenu.resolve({ sessionId: selParent }));
-assert.deepEqual(parentMenu.map((action) => action.id), ['dsme.stop', 'dsme.merge', 'dsme.move', 'dsme.backup', 'dsme.delete']);
+assert.deepEqual(parentMenu.map((action) => action.id), ['dsme.merge', 'dsme.move', 'dsme.backup', 'dsme.undo', 'dsme.stop', 'dsme.delete']);
+assert.deepEqual(parentMenu.map((action) => action.icon && action.icon.key), ['dsme.merge', 'dsme.move', 'dsme.backup', 'dsme.undo', 'dsme.release', 'dsme.delete']);
 assert.equal(parentMenu.find((action) => action.id === 'dsme.delete').disabled, false);
 const runningChildMenu = Array.from(sessionMenu.resolve({ sessionId: selRunningChild }));
 assert.equal(runningChildMenu.find((action) => action.id === 'dsme.delete').disabled, true, 'running child is never deletable');
@@ -380,7 +412,8 @@ assert.equal(canStopSession(null), false);
 
 store.state = { ...heldState };
 const heldMenu = Array.from(sessionMenu.resolve({ sessionId: selHeldRoot }));
-assert.deepEqual(heldMenu.map((action) => action.id), ['dsme.stop', 'dsme.merge', 'dsme.move', 'dsme.backup', 'dsme.delete'], 'held ordinary row exposes release before the other actions');
+assert.deepEqual(heldMenu.map((action) => action.id), ['dsme.merge', 'dsme.move', 'dsme.backup', 'dsme.undo', 'dsme.stop', 'dsme.delete'], 'held row keeps normal actions first and all red actions together');
+assert.deepEqual(heldMenu.map((action) => action.icon && action.icon.key), ['dsme.merge', 'dsme.move', 'dsme.backup', 'dsme.undo', 'dsme.release', 'dsme.delete'], 'held release uses the open-padlock glyph');
 const heldAction = heldMenu.find((action) => action.id === 'dsme.stop');
 assert.equal(heldAction.danger, true);
 assert.match(heldAction.label, /释放被占用的会话/, 'held row menu uses release wording');
@@ -390,7 +423,8 @@ assert.deepEqual(Array.from(store.state.dialog.ids), [selHeldRoot]);
 
 store.state = { ...selectState };
 const runningRootMenu = Array.from(sessionMenu.resolve({ sessionId: selRunningRoot }));
-assert.deepEqual(runningRootMenu.map((action) => action.id), ['dsme.stop', 'dsme.merge', 'dsme.move', 'dsme.backup', 'dsme.delete'], 'running ordinary row exposes stop before the blocked actions');
+assert.deepEqual(runningRootMenu.map((action) => action.id), ['dsme.merge', 'dsme.move', 'dsme.backup', 'dsme.undo', 'dsme.stop', 'dsme.delete'], 'running ordinary row keeps one stable menu order');
+assert.deepEqual(runningRootMenu.map((action) => action.icon && action.icon.key), ['dsme.merge', 'dsme.move', 'dsme.backup', 'dsme.undo', 'dsme.stop', 'dsme.delete'], 'running stop uses the stop-square glyph');
 const stopAction = runningRootMenu.find((action) => action.id === 'dsme.stop');
 assert.equal(stopAction.danger, true);
 assert.equal(typeof stopAction.run, 'function');
@@ -399,6 +433,7 @@ assert.equal(runningChildMenu.some((action) => action.id === 'dsme.stop'), false
 const idleStopAction = parentMenu.find((action) => action.id === 'dsme.stop');
 assert.ok(idleStopAction, 'idle ordinary menu still offers a recovery release entry, even without a live marker');
 assert.equal(idleStopAction.danger, true);
+assert.equal(idleStopAction.disabled, true, 'idle unheld session renders the release entry greyed out');
 assert.match(idleStopAction.label, /释放会话占用/);
 stopAction.run();
 assert.equal(store.state.dialog.kind, 'stop');
@@ -440,6 +475,8 @@ assert.ok(source.includes("canStopSession(session)"), 'row gates the Stop/Releas
 assert.ok(source.includes("postJson('stop', { ids: ids, confirm: true })"), 'client sends explicit confirmation to the host');
 assert.ok(source.includes("Badge({ tone: 'held' }, L('占用中', 'Held'))"), 'held rows render the occupied badge');
 assert.ok(source.includes("L('释放', 'Release')"), 'held rows expose the row release button');
+assert.ok(source.includes("Open this session (available while held; no need to release first)"), 'held rows keep an explicit Open action without releasing the live hold');
+assert.ok(source.includes("if (event.target.closest('button, a, select, label')) return;"), 'double-click reaches the row when it starts on the checkbox or plain row content, while real buttons keep their own behavior');
 assert.ok(source.includes("L('释放被占用的会话…', 'Release held session…')"), 'held menu uses release wording');
 assert.ok(source.includes("L('释放会话占用（若被锁）…', 'Release session hold (if locked)…')"), 'other ordinary rows keep the recovery release entry');
 
@@ -607,6 +644,131 @@ moveResponse = {
 await hooks.moveSessions([selParent], 'D:\\Shared', 'ws-shared-a');
 assert.match(store.state.toast.message, /连同 3 个子智能体上下文/, 'the move toast reports relocated dependent contexts, including repair-only moves');
 assert.match(store.state.toast.message, /已移动 1 个会话/, 'the root result is still summarized');
+
+// ---------------------------------------------------------------------------
+// v0.4.9-alpha.1 build 2: read-only archived preview and one-turn undo.
+// ---------------------------------------------------------------------------
+const { canUndoSession, runUndo, PreviewDialog, formatTimestamp } = hooks;
+assert.notEqual(formatTimestamp(1798520242088), '—', 'numeric event timestamps from real DSH logs render as local date/time');
+assert.notEqual(formatTimestamp('2026-12-30T11:36:37.000Z'), '—');
+const archivedIdle = {
+  id: 'session-archived-idle', title: 'Archived sample', cwd: 'C:\\work', workspaceTitle: 'Work',
+  archived: true, running: false, live: false, subagent: false, origin: null,
+};
+assert.equal(canUndoSession(archivedIdle), true, 'an archived cold ordinary session can be previewed and undone while staying archived');
+assert.equal(canUndoSession({ ...archivedIdle, running: true }), false, 'running sessions cannot be undone');
+assert.equal(canUndoSession({ ...archivedIdle, live: true }), true, 'held ordinary sessions expose Undo and use the combined release-and-undo confirmation');
+assert.equal(canUndoSession({ ...archivedIdle, undoAvailable: false }), false, 'sessions without a previous completed assistant final answer hide Undo');
+assert.equal(canUndoSession({ ...archivedIdle, live: true, undoAvailable: true }), true, 'held sessions with a checkpoint keep the combined Undo action');
+assert.equal(canUndoSession({ ...archivedIdle, archived: false, subagent: true, origin: 'subagent' }), false, 'dependent subagent contexts cannot be undone alone');
+assert.equal(canUndoSession({ ...archivedIdle, archived: false, origin: 'side' }), false, 'side contexts cannot be undone alone');
+assert.equal(canUndoSession(null), false);
+
+store.state = { ...selectState, sessions: [...selectState.sessions, archivedIdle] };
+const archivedMenu = Array.from(sessionMenu.resolve({ sessionId: archivedIdle.id }));
+assert.deepEqual(archivedMenu.map((action) => action.id), ['dsme.preview', 'dsme.merge', 'dsme.move', 'dsme.backup', 'dsme.undo', 'dsme.stop', 'dsme.delete']);
+assert.deepEqual(archivedMenu.map((action) => action.icon && action.icon.key), ['dsme.preview', 'dsme.merge', 'dsme.move', 'dsme.backup', 'dsme.undo', 'dsme.release', 'dsme.delete'], 'archived preview carries the eye icon and every other action stays aligned');
+archivedMenu.find((action) => action.id === 'dsme.preview').run();
+assert.equal(store.state.dialog.kind, 'preview');
+assert.equal(store.state.dialog.id, archivedIdle.id);
+assert.match(store.state.dialog.title, /Archived sample/);
+store.state = { ...selectState, sessions: [...selectState.sessions, archivedIdle] };
+archivedMenu.find((action) => action.id === 'dsme.undo').run();
+assert.equal(store.state.dialog.kind, 'undo');
+assert.equal(store.state.dialog.id, archivedIdle.id);
+
+const heldIdle = { ...archivedIdle, id: 'session-held-idle', title: 'Held sample', archived: false, live: true };
+store.state = { ...selectState, sessions: [...selectState.sessions, heldIdle] };
+const heldUndoMenu = Array.from(sessionMenu.resolve({ sessionId: heldIdle.id }));
+assert.ok(heldUndoMenu.some((action) => action.id === 'dsme.stop'), 'held sessions keep the separate Release action');
+const heldUndo = heldUndoMenu.find((action) => action.id === 'dsme.undo');
+assert.ok(heldUndo, 'held sessions expose Undo directly as well as Open and Release');
+assert.match(heldUndo.label, /解除占用并撤回/);
+heldUndo.run();
+assert.equal(store.state.dialog.kind, 'undo');
+assert.equal(store.state.dialog.id, heldIdle.id);
+
+store.state = { ...selectState, sessions: [...selectState.sessions, archivedIdle] };
+const previewDialog = PreviewDialog({ id: archivedIdle.id, title: 'Archived sample' });
+assert.match(previewDialog.props.title, /只读预览.*Archived sample/);
+assert.match(collectText(previewDialog.children), /只读预览不会取消归档/);
+assert.ok(source.includes("releaseHold ? L('解除占用并撤回', 'Release hold and undo') : L('确认撤回', 'Undo')"), 'held undo confirmation offers the combined release-and-undo action');
+assert.ok(source.includes("L('解除占用并撤回一轮，恢复到上一轮助手最终输出', 'Release the hold and undo one turn to the previous assistant final answer')"), 'held rows explain the combined release-and-undo action in place');
+assert.ok(source.includes("postJson('undo', { id: props.id, dryRun: true })"), 'UndoDialog inspects the checkpoint before enabling confirmation');
+assert.ok(source.includes("postJson('undo', { id: id, confirm: true, releaseHold: releaseHold === true })"), 'only the confirmed undo request may carry releaseHold');
+assert.ok(source.includes("session.archived ? Badge") && source.includes("kind: 'preview'"), 'archived rows expose read-only preview');
+const rowSlotsStart = source.indexOf('// Every row renders the same four slots');
+const rowSlotsEnd = source.indexOf('      const body = sessions.length', rowSlotsStart);
+assert.ok(rowSlotsStart > 0 && rowSlotsEnd > rowSlotsStart, 'fixed row action block found');
+const rowSlots = source.slice(rowSlotsStart, rowSlotsEnd);
+const slotLabels = [
+  "}, L('打开', 'Open')),",
+  "}, L('预览', 'Preview')),",
+  "}, L('撤回', 'Undo')),",
+  "}, running ? L('停止', 'Stop') : L('释放', 'Release'))));",
+];
+let lastSlot = -1;
+for (const label of slotLabels) {
+  const at = rowSlots.indexOf(label);
+  assert.ok(at > lastSlot, 'row action slots stay in fixed order: ' + label);
+  lastSlot = at;
+}
+for (const guard of ['disabled: !canOpen', 'disabled: !canPreview', 'disabled: !undoable', 'disabled: !stoppable']) {
+  assert.ok(rowSlots.includes(guard), 'unavailable row action stays rendered but disabled: ' + guard);
+}
+assert.ok(source.includes('grid-template-columns: repeat(4, minmax(0, 1fr))'), 'four equal-width action columns align every row');
+assert.ok(!rowSlots.includes('Badge('), 'status badges do not occupy or squeeze the fixed four action slots');
+const nameCellStart = source.indexOf("h('div', { className: 'dsme-name' }");
+const nameCellEnd = source.indexOf('session.subagent === true', nameCellStart);
+assert.ok(source.slice(nameCellStart, nameCellEnd).includes("Badge({ tone: 'held' }, L('占用中', 'Held'))"), 'held badge is rendered beside the title so four action buttons never make it clip Release');
+
+const normalThenDanger = (menu, label) => {
+  const colors = Array.from(menu, (action) => Boolean(action.danger));
+  assert.deepEqual(colors, [...colors].sort((a, b) => Number(a) - Number(b)), label + ': normal (white) actions come first and danger (red) actions stay together at the end');
+};
+normalThenDanger(heldMenu, 'held regular menu');
+normalThenDanger(runningRootMenu, 'running regular menu');
+normalThenDanger(archivedMenu, 'archived regular menu');
+assert.equal(archivedMenu.find((action) => action.id === 'dsme.undo').danger, true);
+assert.equal(archivedMenu.find((action) => action.id === 'dsme.delete').danger, true);
+assert.equal(archivedMenu.find((action) => action.id === 'dsme.preview').danger, undefined);
+assert.equal(archivedMenu.find((action) => action.id === 'dsme.undo').separatorBefore, true, 'a separator opens the red danger group');
+assert.ok(archivedMenu.findIndex((action) => action.id === 'dsme.delete') === archivedMenu.length - 1, 'permanent delete stays the last action');
+
+fetchCalls.length = 0;
+undoResponse = {
+  status: 200,
+  payload: { ok: true, releasedHold: { mode: 'dispose', warnings: [] }, plan: { keptEvents: 7, removedEvents: 7, removedTurns: [{ turn: 1 }], target: { turn: 0 }, undoneFinal: { turn: 1 } }, session: { archived: true } },
+};
+await runUndo('session-held', true);
+assert.equal(fetchCalls[0].url, '/api/session-manager-enhanced/undo');
+assert.deepEqual(fetchCalls[0].body, { id: 'session-held', confirm: true, releaseHold: true }, 'combined held undo submits explicit confirmation and releaseHold');
+assert.equal(store.state.toast.tone, 'info');
+assert.match(store.state.toast.message, /已解除原占用并撤回/);
+assert.equal(store.state.busy, null);
+
+// Undo uses the same renderer-only refresh as dsh-desktop-power-menu:
+// window.location.reload(). This discards every stale in-flight renderer
+// request and remounts the manager against the fresh host list.
+assert.equal(reloadCalls, 1, 'successful Undo reloads the renderer once using the power-menu protocol');
+assert.equal(fetchCalls.filter((call) => call.url.endsWith('/list')).length, 0, 'successful Undo reloads instead of reusing the in-page list state');
+assert.equal(store.state.busy, null);
+fetchCalls.length = 0;
+reloadError = new Error('reload blocked');
+await runUndo('session-held', true);
+assert.equal(reloadCalls, 2, 'fallback path was reached through the same reload call');
+assert.equal(fetchCalls[0].url, '/api/session-manager-enhanced/undo');
+assert.equal(fetchCalls[fetchCalls.length - 1].url, '/api/session-manager-enhanced/list', 'if renderer reload throws, the existing forced list refresh still runs');
+assert.match(store.state.toast.message, /自动刷新页面失败/, 'fallback tells the user the automatic page refresh failed');
+reloadError = null;
+
+fetchCalls.length = 0;
+undoResponse = { status: 409, payload: { ok: false, error: { code: 'session-held', message: 'still held' } } };
+await runUndo('session-held', true);
+assert.equal(store.state.toast.tone, 'error');
+assert.match(store.state.toast.message, /占用中/);
+assert.equal(fetchCalls.length, 1, 'failed combined undo refreshes nothing and does not claim success');
+assert.equal(store.state.busy, null);
 
 store.state = { ...initialState };
 

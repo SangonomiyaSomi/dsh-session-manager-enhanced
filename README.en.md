@@ -45,8 +45,16 @@ An enhanced session-management plugin for DeepSeek Harness (DSH): brings session
 
 - Archive, unarchive and permanently delete; move and delete check running state and write-handle ownership first.
 - A running regular session on DSH 0.4 can be stopped after explicit confirmation: the current turn is cancelled, idle is awaited, live holders are released and write handles are closed. Queued unprocessed input may be dropped and external side effects cannot be undone.
-- A session that is **not running but still held by this process** is marked **Held**. After explicit confirmation its live holder and write handle can be released so it can be deleted normally. Handles held by another window or process are refused with a prompt to close the owner first.
+- A session that is **not running but still held by this process** is marked **Held**. After explicit confirmation its live holder and write handle can be released so it can be deleted normally. The released session stays visible in the sidebar rather than disappearing until a refresh. Handles held by another window or process are refused with a prompt to close the owner first.
 - Delete never automatically stops or releases working agents. Every stop or release entry requires both a confirmation dialog and an explicit acknowledgement checkbox.
+
+### Archived preview and undo
+
+- **Read-only archived preview**: archived rows offer **Preview**, and double-clicking an archived row or using its context menu opens the same dialog. The preview decodes the log inside the plugin and shows only messages you sent, the assistant's visible answers, and tool calls/results; hidden reasoning and internal injections are omitted, and long text or large histories are safely truncated. Preview never unarchives, opens DSH chat or rewrites the log.
+- **Undo one turn**: the fixed **Undo** slot first inspects the checkpoint; confirmation shows how many events are kept or removed, the latest assistant final answer being undone, and the previous assistant final output to restore. Confirming removes the newest turn and everything after its start, restoring the session to the state of the previous completed assistant final answer (a trailing unfinished or failed turn is also trimmed first). A two-turn session can undo its newest turn whenever the first turn has a valid final answer; older complete turns can be undone again one at a time. When no checkpoint exists, the button stays in place but is disabled and greyed out, so a one-turn remainder never opens a dialog that can only fail.
+- **Backup and atomic replacement**: before undo, the original log bytes are backed up beside it as `.undo-backup-<timestamp>.bak`; the log is then atomically replaced and verified. Encoding or write failures attempt to restore the original. After a successful undo, the renderer alone reloads with `window.location.reload()`, the same refresh protocol as `dsh-desktop-power-menu`; the host and session logs stay running. The remounted manager immediately reads the fresh list and shows the new title, size, held state and available actions, with no manual refresh needed. If the reload call throws, it falls back to a forced fresh list read and a warning. A non-archived session is announced again to DSH so it can be opened directly and may show as Held again afterwards; Open works directly without releasing first. An archived session stays archived.
+- **One-step undo for Held sessions**: a Held ordinary session also shows **Undo**, and its confirmation button reads **Release hold and undo**. One confirmation first releases this process's live holder and write handle, then performs the undo, with no separate manual release step. Running sessions must be stopped first; subagent and side contexts cannot be undone individually.
+- **Fixed action slots, context-menu groups and icons**: every row keeps four action columns in the fixed order Open, Preview, Undo, Release (Stop while running). Running, Held and Archived badges sit beside the title instead of inside the button strip. Unavailable actions remain in place, greyed out rather than disappearing, so columns stay aligned and a Held row never pushes Release out. The context menu puts normal white actions first (Preview when archived, Merge, Move, Backup) and groups all red danger actions at the end (Undo, Release/Stop, Delete), with permanent Delete always last. Every menu item carries a semantic, theme-aware outline icon, and workspace Import has an upload icon as well.
 
 ### Merge sessions
 
@@ -90,7 +98,7 @@ An enhanced session-management plugin for DeepSeek Harness (DSH): brings session
 
 ## Requirements
 
-- DeepSeek Harness **0.3.x / 0.4.x**; both workspace generations are supported. Verified in isolated DSH `0.3.0-rc.5` and `0.4.0-rc.1` environments.
+- DeepSeek Harness **0.3.x / 0.4.x**; both workspace generations are supported. Stable baselines are isolated DSH `0.3.0-rc.5` and `0.4.0-rc.2`; releases on the `alpha` branch additionally adapt to DSH `0.4.1-alpha.1`.
 - Only DSH's default JSONL session backend (including zstd-compressed logs) is supported. With optional non-JSONL backends such as SQLite, file-backed management routes refuse to operate rather than risk corruption.
 - Git sync requires a working local `git`. OneDrive sync requires OneDrive installed and a dedicated subfolder under its root.
 - The plugin has no third-party runtime dependencies and needs no compiler or bundler. Tests and CLI helpers run on Node.js; this release passed on system Node.js 26 and DSH's bundled Node.js 24.
@@ -119,27 +127,27 @@ npm pack
 dsh plugin --profile <profile> add .\dsh-session-manager-enhanced-<version>.tgz
 ```
 
-Read the verification workflow in [docs/Development.en.md](docs/Development.en.md) before releasing. Version summaries and the detailed feature development log are both in that document.
+Read the verification workflow in [docs/Development.en.md](docs/Development.en.md) before releasing. Version summaries and the detailed feature development log are both in that document; alpha-branch release notes are in [docs/release-notes-v0.4.9-alpha.1.md](docs/release-notes-v0.4.9-alpha.1.md).
 
 ## Install
 
-**From DSH (recommended)**
+> Prereleases on the `alpha` branch are delivered only through GitHub prerelease assets or this repository's source verification package. They are not published to npm or the plugin marketplace. See README on `main` for stable installation.
 
-Open **Plugins** → **Add plugin** → type `dsh-session-manager-enhanced` → **Install**. A pinned sidebar entry appears after installation.
-
-**From npm into a profile**
+**From a GitHub prerelease asset**
 
 ```sh
-dsh plugin --profile <profile> add dsh-session-manager-enhanced@0.4.8
+dsh plugin --profile <profile> add https://github.com/SangonomiyaSomi/dsh-session-manager-enhanced/releases/download/v0.4.9-alpha.1/dsh-session-manager-enhanced-0.4.9-alpha.1.tgz
 ```
 
-**From a GitHub Release asset**
+**From a local tgz**
+
+Choose the local `dsh-session-manager-enhanced-0.4.9-alpha.1.tgz` from the DSH plugin page, or run:
 
 ```sh
-dsh plugin --profile <profile> add https://github.com/SangonomiyaSomi/dsh-session-manager-enhanced/releases/download/v0.4.8/dsh-session-manager-enhanced-0.4.8.tgz
+dsh plugin --profile <profile> add <local-path>\dsh-session-manager-enhanced-0.4.9-alpha.1.tgz
 ```
 
-> If a registry mirror has not yet caught up with a new release, use the explicit version or the GitHub asset URL. Update an existing installation with `dsh plugin --profile <profile> add dsh-session-manager-enhanced@<version>` and restart DSH. Back up `.dsh/sessions`, `.dsh/storages` and your sync repository first.
+Restart DSH after installing or updating. Back up `.dsh/sessions`, `.dsh/storages` and your sync repository first.
 
 ## Development and license
 

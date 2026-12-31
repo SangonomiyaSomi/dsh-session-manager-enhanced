@@ -447,6 +447,241 @@ test('host move detaches the old workspace when its sessionIds getter is path-fi
   assert.equal(again.json.results[0].error.code, 'already-in-workspace')
 })
 
+function conversationEvents(startAt, count, label = '') {
+  const events = []
+  let seq = startAt
+  for (let turn = 0; turn < count; turn += 1) {
+    events.push(
+      { type: 'turn/start', seq: seq++, time: 1799000000000 + seq, data: { turn } },
+      { type: 'step/start', seq: seq++, time: 1799000000000 + seq, data: { turn, step: 1 } },
+      { type: 'user/message', seq: seq++, time: 1799000000000 + seq, data: { role: 'user', source: { kind: 'user' }, id: 'user-' + turn, content: [{ type: 'text', text: label + ' question ' + turn }] } },
+      { type: 'assistant/message', seq: seq++, time: 1799000000000 + seq, data: { turn, step: 1, message: { role: 'assistant', source: { kind: 'model' }, id: 'assistant-' + turn, content: [{ type: 'reasoning', text: 'hidden reasoning' }, { type: 'text', text: label + ' FINAL ' + turn }] } } },
+      { type: 'step/end', seq: seq++, time: 1799000000000 + seq, data: { turn, step: 1 } },
+      { type: 'turn/end', seq: seq++, time: 1799000000000 + seq, data: { turn, reason: { kind: 'completed' } } },
+      { type: 'session/title', seq: seq++, time: 1799000000000 + seq, data: { title: label + ' title ' + turn, source: 'model' } },
+    )
+  }
+  return events
+}
+
+test('archived preview is read-only and undo restores the previous assistant final output with backups and safety gates', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'dsme-conversation-'))
+  const workspace = join(root, 'workspace')
+  await mkdir(workspace, { recursive: true })
+  const host = makeHost(root, [workspace])
+  t.after(async () => { await rm(root, { recursive: true, force: true }) })
+
+  const archivedId = 'session-undo-archived'
+  const archivedHeader = { id: archivedId, version: 4, cwd: workspace, createdAt: 100 }
+  const archivedEvents = [...conversationEvents(0, 2, 'ARCHIVED')]
+  const archivedBody = archivedEvents.map(event => JSON.stringify(event)).join('\n') + '\n'
+  const archivedLog = await writeSession(root, archivedHeader, archivedBody)
+  host.registry.archivedSessionIds.push(archivedId)
+  const originalRaw = await readFile(archivedLog)
+  const beforeEntries = await readdir(dirname(archivedLog))
+
+  const preview = await host.call('preview', { id: archivedId })
+  assert.equal(preview.status, 200)
+  assert.equal(preview.json.preview.readOnly, true)
+  assert.equal(preview.json.session.archived, true)
+  assert.deepEqual(preview.json.preview.items.map(item => item.kind), ['user', 'assistant', 'user', 'assistant'])
+  assert.equal(preview.json.preview.items[1].text, 'ARCHIVED FINAL 0')
+  assert.equal(preview.json.preview.items[3].text, 'ARCHIVED FINAL 1')
+  assert.ok(!JSON.stringify(preview.json).includes('hidden reasoning'))
+  assert.ok((await readFile(archivedLog)).equals(originalRaw), 'preview must not modify the log bytes')
+  assert.deepEqual(await readdir(dirname(archivedLog)), beforeEntries, 'preview creates no files')
+  assert.ok(host.registry.archivedSessionIds.includes(archivedId), 'preview never unarchives')
+  const listedBeforeUndo = await host.call('list', {})
+  const undoableRow = listedBeforeUndo.json.sessions.find(row => row.id === archivedId)
+  assert.equal(undoableRow.undoAvailable, true, 'a two-turn session with a completed previous answer is exposed as undoable')
+  assert.equal(undoableRow.undoTargetTurn, 0)
+
+  const noConfirm = await host.call('undo', { id: archivedId })
+  assert.equal(noConfirm.status, 400)
+  assert.equal(noConfirm.json.error.code, 'undo-confirm-required')
+  assert.ok((await readFile(archivedLog)).equals(originalRaw))
+
+  // A held idle session is planned for display but cannot be rewritten.
+  host.services.sessions = { get(id) { return id === archivedId ? { held: true } : undefined } }
+  const heldPlan = await host.call('undo', { id: archivedId, dryRun: true })
+  assert.equal(heldPlan.status, 200)
+  assert.equal(heldPlan.json.blockedReason, 'session-held')
+  const heldAttempt = await host.call('undo', { id: archivedId, confirm: true })
+  assert.equal(heldAttempt.status, 409)
+  assert.equal(heldAttempt.json.error.code, 'session-held')
+  assert.ok((await readFile(archivedLog)).equals(originalRaw))
+  delete host.services.sessions
+
+  host.running.add(archivedId)
+  const runningPlan = await host.call('undo', { id: archivedId, dryRun: true })
+  assert.equal(runningPlan.json.blockedReason, 'session-running')
+  const runningAttempt = await host.call('undo', { id: archivedId, confirm: true })
+  assert.equal(runningAttempt.status, 409)
+  assert.equal(runningAttempt.json.error.code, 'session-running')
+  assert.ok((await readFile(archivedLog)).equals(originalRaw))
+  host.running.delete(archivedId)
+
+  let announcements = 0
+  host.services.sessionController = {
+    async resolveAgent(id) {
+      announcements += 1
+      assert.equal(id, archivedId)
+      return { agent: { status: 'idle' } }
+    },
+  }
+  const plan = await host.call('undo', { id: archivedId, dryRun: true })
+  assert.equal(plan.status, 200)
+  assert.equal(plan.json.dryRun, true)
+  assert.equal(plan.json.plan.totalEvents, archivedEvents.length)
+  assert.equal(plan.json.plan.keptEvents, 7)
+  assert.equal(plan.json.plan.target.turn, 0)
+  assert.equal(plan.json.plan.target.excerpt, 'ARCHIVED FINAL 0')
+  assert.equal(plan.json.plan.undoneFinal.turn, 1)
+  assert.equal(plan.json.plan.undoneFinal.excerpt, 'ARCHIVED FINAL 1')
+  assert.ok((await readFile(archivedLog)).equals(originalRaw))
+
+  const undone = await host.call('undo', { id: archivedId, confirm: true })
+  assert.equal(undone.status, 200)
+  assert.equal(undone.json.dryRun, false)
+  assert.equal(undone.json.session.archived, true)
+  assert.equal(undone.json.runtimeSession, null)
+  assert.equal(announcements, 0, 'archived logs are not resumed into DSH')
+  assert.ok(existsSync(undone.json.backupPath))
+  assert.ok((await readFile(undone.json.backupPath)).equals(originalRaw), 'backup keeps original compressed bytes')
+  const restored = decodeLog(await readFile(archivedLog), true)
+  const restoredLines = restored.trim().split('\n')
+  assert.equal(restoredLines.length, 8, 'header plus seven retained events')
+  assert.equal(JSON.parse(restoredLines[0]).id, archivedId)
+  const last = JSON.parse(restoredLines[7])
+  assert.equal(last.type, 'session/title')
+  assert.equal(last.data.title, 'ARCHIVED title 0')
+  assert.ok(host.registry.archivedSessionIds.includes(archivedId), 'undo keeps archived state')
+  assert.ok((await readdir(dirname(archivedLog))).some(name => name.includes('.undo-backup-')))
+  assert.ok(!(await readdir(dirname(archivedLog))).some(name => name.endsWith('.tmp')), 'atomic temp files are gone')
+
+  const afterPreview = await host.call('preview', { id: archivedId })
+  assert.deepEqual(afterPreview.json.preview.items.map(item => item.text), ['ARCHIVED question 0', 'ARCHIVED FINAL 0'])
+
+  const unavailable = await host.call('undo', { id: archivedId, dryRun: true })
+  assert.equal(unavailable.status, 409)
+  assert.equal(unavailable.json.error.code, 'undo-unavailable')
+  const listedAfterUndo = await host.call('list', {})
+  const exhaustedRow = listedAfterUndo.json.sessions.find(row => row.id === archivedId)
+  assert.equal(exhaustedRow.undoAvailable, false, 'after undoing a two-turn session only one turn remains and the button is hidden')
+
+  // Held idle sessions can be released and undone in one confirmed operation.
+  const heldId = 'session-undo-held'
+  const heldLog = await writeSession(root, { id: heldId, version: 4, cwd: workspace, createdAt: 220 }, archivedBody)
+  host.registry.archivedSessionIds.push(heldId)
+  const heldRaw = await readFile(heldLog)
+  const originalAgents = host.services.agents
+  const originalSessions = host.services.sessions
+  const originalReserve = host.services.sessionPersistence.reserveDeletion
+  let holdDetached = 0
+  let heldWriterActive = true
+  const heldSession = { id: heldId, header: { id: heldId, title: 'Held sidebar sample', cwd: workspace } }
+  const heldAgent = {
+    status: 'idle',
+    session: heldSession,
+    async dispose() { /* idle agent disposal succeeds */ },
+  }
+  const heldAgentEntry = { id: heldId, agent: heldAgent }
+  const heldSessionEntry = {
+    id: heldId,
+    session: heldSession,
+    detach() {
+      holdDetached += 1
+      this.store.delete(heldId)
+      heldWriterActive = false
+    },
+  }
+  const heldAgents = {
+    store: new Map([[heldId, heldAgentEntry]]),
+    get(id) { return this.store.get(id)?.agent },
+    detachEntered(entry) { this.store.delete(heldId) },
+  }
+  const heldSessions = {
+    store: new Map([[heldId, heldSessionEntry]]),
+    get(id) { return this.store.get(id)?.session },
+  }
+  heldSessionEntry.store = heldSessions.store
+  host.services.agents = heldAgents
+  host.services.sessions = heldSessions
+  const sidebarAnnouncements = []
+  host.ctx.emit = (name, payload) => { sidebarAnnouncements.push({ name, payload }) }
+  host.services.sessionController = {
+    listState: {
+      summaryFor(session) {
+        assert.equal(session, heldSession, 'the sidebar summary is captured from the attached Session before detaching it')
+        return { sessionId: heldId, title: 'Held sidebar sample', running: true, agentAvailable: true, updatedAt: 123 }
+      },
+    },
+  }
+  host.services.sessionPersistence.reserveDeletion = async id => {
+    if (id === heldId && heldWriterActive) {
+      const error = new Error('session is already owned by an active write handle')
+      error.name = 'SessionAlreadyOwnedError'
+      throw error
+    }
+    return { async release() {} }
+  }
+  const heldDry = await host.call('undo', { id: heldId, dryRun: true })
+  assert.equal(heldDry.status, 200)
+  assert.equal(heldDry.json.blockedReason, 'session-held')
+  assert.equal(heldDry.json.canReleaseHold, true)
+  const heldNoRelease = await host.call('undo', { id: heldId, confirm: true })
+  assert.equal(heldNoRelease.status, 409)
+  assert.equal(heldNoRelease.json.error.code, 'session-held')
+  assert.equal(holdDetached, 0)
+  assert.ok((await readFile(heldLog)).equals(heldRaw))
+  const releasedUndo = await host.call('undo', { id: heldId, confirm: true, releaseHold: true })
+  assert.equal(releasedUndo.status, 200)
+  assert.equal(holdDetached, 1, 'the live session holder is detached')
+  assert.equal(heldSessions.store.size, 0)
+  assert.equal(heldAgents.store.size, 0)
+  assert.equal(releasedUndo.json.releasedHold.mode, 'dispose')
+  assert.equal(releasedUndo.json.session.archived, true)
+  assert.equal(releasedUndo.json.runtimeSession, null)
+  assert.deepEqual(sidebarAnnouncements, [{
+    name: 'api-session/added',
+    payload: { sessionId: heldId, title: 'Held sidebar sample', running: false, agentAvailable: false, updatedAt: 123, formatStatus: 'current' },
+  }], 'after detach removal, the still-on-disk session is re-announced to the sidebar as cold instead of staying missing until refresh')
+  assert.ok((await readFile(heldLog)).equals(heldRaw) === false)
+  assert.equal(decodeLog(await readFile(heldLog), true).trim().split('\n').length, 8)
+  assert.ok(existsSync(releasedUndo.json.backupPath))
+  host.services.agents = originalAgents
+  delete host.services.sessions
+  delete host.services.sessionController
+  delete host.ctx.emit
+  if (originalReserve === undefined) delete host.services.sessionPersistence.reserveDeletion
+  else host.services.sessionPersistence.reserveDeletion = originalReserve
+
+  // Non-archived idle sessions are announced to DSH after the rewrite.
+  const liveId = 'session-undo-live'
+  const liveLog = await writeSession(root, { id: liveId, version: 4, cwd: workspace, createdAt: 200 }, archivedBody)
+  host.services.sessionController = {
+    async resolveAgent(id) {
+      announcements += 1
+      assert.equal(id, liveId)
+      return { agent: { status: 'idle' } }
+    },
+  }
+  const liveUndo = await host.call('undo', { id: liveId, confirm: true })
+  assert.equal(liveUndo.status, 200)
+  assert.equal(liveUndo.json.session.archived, false)
+  assert.deepEqual(liveUndo.json.runtimeSession, { announced: true, live: true })
+  assert.equal(announcements, 1)
+  assert.equal(decodeLog(await readFile(liveLog), true).trim().split('\n').length, 8)
+  assert.ok(existsSync(liveUndo.json.backupPath))
+
+  // Dependent contexts cannot be undone on their own.
+  const subagentId = 'session-undo-subagent'
+  await writeSession(root, { id: subagentId, version: 4, cwd: workspace, origin: 'subagent', parentSession: liveId, createdAt: 300 }, archivedBody)
+  const subagent = await host.call('undo', { id: subagentId, confirm: true })
+  assert.equal(subagent.status, 409)
+  assert.equal(subagent.json.error.code, 'subagent-context')
+})
+
 test('host import normalizes ids and removes subagent markers (issue #1)', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'dsme-issue1-'))
   const workspaceA = join(root, 'workspace-a')

@@ -48,8 +48,16 @@
 
 - 支持归档、取消归档、永久删除；删除和移动前会检查运行状态与写句柄占用。
 - DSH 0.4 中运行中的普通会话可在二次确认后手动停止：取消当前轮次，等待 Agent 空闲，释放实时持有并关闭写入句柄；排队但未处理的输入可能丢弃，外部副作用不可撤销。
-- 「未运行但仍被本进程持有」的会话显示为「占用中」，可显式确认后释放占用与写入句柄，再正常删除；其他窗口或进程持有的写句柄会被明确拒绝并提示先关闭占用源。
+- 「未运行但仍被本进程持有」的会话显示为「占用中」，可显式确认后释放占用与写入句柄，再正常删除；释放后会话仍保留在左侧栏，不会暂时消失到刷新后才重现。其他窗口或进程持有的写句柄会被明确拒绝并提示先关闭占用源。
 - 删除普通会话仍不会自动停止或释放正在工作的智能体；所有停止、释放入口都要求二次确认和显式勾选声明。
+
+### 归档预览与撤回
+
+- **归档只读预览**：已归档会话行提供「预览」，也可双击归档行或从右键菜单打开。预览在插件内读取解码后的日志，只显示你发送的消息、助手可见回答以及工具调用与结果；隐藏推理和内部注入不显示，长文本与大量条目会安全截断。预览不会取消归档、不会打开 DSH 聊天，也不会改写日志。
+- **撤回一轮**：普通会话的「撤回」槽位会先核对检查点，确认框展示将保留/移除的事件数、将被撤回的最近助手最终回答，以及要恢复到的上一轮助手最终输出。确认后移除最新轮次及其后事件，把会话恢复到上一轮已完成助手最终回答的状态（末尾未完成或失败轮也会先整轮裁掉）；两轮会话只要首轮有合格的最终回答即可正常撤回一轮，更早还有完整轮次时可再次撤回。没有可恢复检查点时按钮保留在原位但置灰禁用，撤回后只剩当前一轮也不会再误点报错。
+- **备份与原子替换**：撤回前把原日志原始字节备份到同目录的 `.undo-backup-<时间戳>.bak`，再原子替换日志并核对恢复结果；编码或写回失败会尝试恢复原文。撤回成功后采用与 `dsh-desktop-power-menu` 相同的仅重载渲染器方式（`window.location.reload()`），宿主和会话日志不重启；页面重新挂载后立即读取新列表并显示新的标题、大小、占用状态与可用按钮，无需手动刷新。若重载调用异常，则回退为强制重新读取列表并给出提示。非归档会话撤回后会重新发布给 DSH 以便直接打开，随后可能再次显示「占用中」，可直接打开，无需先释放；归档会话撤回后仍保持归档。
+- **占用中一步撤回**：处于「占用中」的普通会话同样显示「撤回」；确认框中的按钮为「解除占用并撤回」，一次确认先释放该进程的实时持有与写入句柄，再执行撤回，无需手动分两步。仍在运行的会话必须先停止，子智能体与侧聊不能单独撤回。
+- **固定操作槽位、右键分组与图标**：每行固定保留四列操作，顺序为「打开、预览、撤回、停止/释放」；运行中、占用中、已归档状态徽章显示在会话标题旁，不占按钮列。任何不可用操作都保留在原位并置灰，不会消失造成错位，占用中的「释放」不再被挤掉。右键菜单把白色常规操作放在前（归档预览、合并、移动、备份），红色危险操作集中在后（撤回、释放/停止、删除），永久删除始终放最后；每个菜单项都有语义对应的主题描边图标，工作区导入也有上传图标。
 
 ### 合并会话
 
@@ -93,7 +101,7 @@
 
 ## 环境要求
 
-- DeepSeek Harness **0.3.x / 0.4.x**，插件同时兼容两代工作区模型。已在 DSH `0.3.0-rc.5`、`0.4.0-rc.1` 隔离环境验证。
+- DeepSeek Harness **0.3.x / 0.4.x**，插件同时兼容两代工作区模型。稳定基线为 DSH `0.3.0-rc.5`、`0.4.0-rc.2`；`alpha` 分支版本另行适配并验证 DSH `0.4.1-alpha.1`。
 - 仅支持 DSH 默认的 JSONL 会话存储后端（含 zstd 压缩日志）；启用可选 SQLite 等非 JSONL 后端时，涉及会话文件的读取与管理操作会被拒绝，避免损坏数据。
 - Git 同步需要本机有可用的 `git`；OneDrive 同步需要本机安装 OneDrive 并使用 OneDrive 根目录内的专用子文件夹。
 - 插件本身没有第三方运行时依赖，不需要编译或打包器。测试与命令行工具使用 Node.js；本版在系统 Node.js 26 与 DSH 隔离运行时 Node.js 24 上通过全部测试。
@@ -122,27 +130,27 @@ npm pack
 dsh plugin --profile <profile> add .\dsh-session-manager-enhanced-<version>.tgz
 ```
 
-发布前请阅读 [docs/Development.md](docs/Development.md) 的验证流程；各版本变更摘要见该文件的版本记录，详细过程见功能开发记录。
+发布前请阅读 [docs/Development.md](docs/Development.md) 的验证流程；各版本变更摘要见该文件的版本记录，详细过程见功能开发记录；alpha 分支发布说明见 [docs/release-notes-v0.4.9-alpha.1.md](docs/release-notes-v0.4.9-alpha.1.md)。
 
 ## 安装
 
-**在 DSH 中安装（推荐）**
+> `alpha` 分支的预发布版本仅通过 GitHub 预发布附件或本仓库源码验证包提供，不发布到 npm 或插件市场。稳定版安装方式请参见 `main` 分支的 README。
 
-打开「插件页」→ 点击「添加插件」→ 输入 `dsh-session-manager-enhanced` → 点击「安装」。安装后侧栏会出现固定入口。
-
-**通过 npm 安装到指定 profile**
+**通过 GitHub 预发布附件安装**
 
 ```sh
-dsh plugin --profile <profile> add dsh-session-manager-enhanced@0.4.8
+dsh plugin --profile <profile> add https://github.com/SangonomiyaSomi/dsh-session-manager-enhanced/releases/download/v0.4.9-alpha.1/dsh-session-manager-enhanced-0.4.9-alpha.1.tgz
 ```
 
-**通过 GitHub Release 附件安装**
+**从本地 tgz 安装**
+
+在 DSH 插件页选择本地 `dsh-session-manager-enhanced-0.4.9-alpha.1.tgz`，或执行：
 
 ```sh
-dsh plugin --profile <profile> add https://github.com/SangonomiyaSomi/dsh-session-manager-enhanced/releases/download/v0.4.8/dsh-session-manager-enhanced-0.4.8.tgz
+dsh plugin --profile <profile> add <本地路径>\dsh-session-manager-enhanced-0.4.9-alpha.1.tgz
 ```
 
-> 如果镜像源尚未同步刚发布的版本，请使用带明确版本号或 GitHub 附件地址；更新已有安装可用 `dsh plugin --profile <profile> add dsh-session-manager-enhanced@<version>`，然后重启 DSH。升级前建议备份 `.dsh/sessions`、`.dsh/storages` 与同步备份目录。
+安装或更新后重启 DSH。升级前建议备份 `.dsh/sessions`、`.dsh/storages` 与同步备份目录。
 
 ## 开发与许可
 
