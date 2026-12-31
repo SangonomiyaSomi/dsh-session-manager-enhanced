@@ -55,8 +55,6 @@
     "screenshots.json",
     "README.md",
     "README.en.md",
-    "Development.md",
-    "Development.en.md",
     "LICENSE"
   ],
   "scripts": {

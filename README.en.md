@@ -4,7 +4,7 @@
 
 An enhanced session-management plugin for DeepSeek Harness (DSH): brings sessions from every workspace into one place for moving, archiving, deleting, exporting, importing and merging, rescues unsent composer drafts, and syncs sessions to your own Git repository or OneDrive. Its display name inside DSH is “Session manager enhanced”.
 
-> Version history, architecture and development workflow now live in [Development.en.md](Development.en.md). This file covers features, building and installation only.
+> Version history, architecture, development workflow and the feature development log now live in [docs/Development.en.md](docs/Development.en.md). This file covers features, building and installation only.
 
 ## Screenshots
 
@@ -119,7 +119,7 @@ npm pack
 dsh plugin --profile <profile> add .\dsh-session-manager-enhanced-<version>.tgz
 ```
 
-Read the verification workflow in [Development.en.md](Development.en.md) before releasing. Alpha-branch changes are described in [docs/release-notes-v0.4.9-alpha.1.md](docs/release-notes-v0.4.9-alpha.1.md).
+Read the verification workflow in [docs/Development.en.md](docs/Development.en.md) before releasing. Version summaries and the detailed feature development log are both in that document; alpha-branch release notes are in [docs/release-notes-v0.4.9-alpha.1.md](docs/release-notes-v0.4.9-alpha.1.md).
 
 ## Install
 
@@ -143,5 +143,5 @@ Restart DSH after installing or updating. Back up `.dsh/sessions`, `.dsh/storage
 
 ## Development and license
 
-- Architecture, i18n maintenance, release workflow, compatibility boundaries and full version history: [Development.en.md](Development.en.md)
+- Architecture, i18n maintenance, release workflow, compatibility boundaries, version history and feature development log: [docs/Development.en.md](docs/Development.en.md)
 - License: [MIT](LICENSE)

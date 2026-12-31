@@ -7,7 +7,7 @@
 
 用于 DeepSeek Harness 的会话管理增强插件：把所有工作区的会话集中到一处，批量移动、归档、删除、导出、导入与合并，救援尚未发送的草稿，并把会话同步到自己的 Git 仓库或 OneDrive。
 
-> 版本变更记录、架构与开发流程已迁移到 [Development.md](Development.md)；本文件只介绍功能、构建与安装。
+> 版本变更记录、架构、开发流程与功能开发记录已迁移到 [docs/Development.md](docs/Development.md)；本文件只介绍功能、构建与安装。
 
 ## 功能截图
 
@@ -122,7 +122,7 @@ npm pack
 dsh plugin --profile <profile> add .\dsh-session-manager-enhanced-<version>.tgz
 ```
 
-发布前请阅读 [Development.md](Development.md) 的验证流程；alpha 分支变更见 [docs/release-notes-v0.4.9-alpha.1.md](docs/release-notes-v0.4.9-alpha.1.md)。
+发布前请阅读 [docs/Development.md](docs/Development.md) 的验证流程；各版本变更摘要见该文件的版本记录，详细过程见功能开发记录；alpha 分支发布说明见 [docs/release-notes-v0.4.9-alpha.1.md](docs/release-notes-v0.4.9-alpha.1.md)。
 
 ## 安装
 
@@ -146,5 +146,5 @@ dsh plugin --profile <profile> add <本地路径>\dsh-session-manager-enhanced-0
 
 ## 开发与许可
 
-- 开发、架构、i18n 维护、发布流程、兼容边界与完整版本记录：[Development.md](Development.md)
+- 开发、架构、i18n 维护、发布流程、兼容边界、版本记录与功能开发记录：[docs/Development.md](docs/Development.md)
 - 许可证：[MIT](LICENSE)
