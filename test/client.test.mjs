@@ -160,6 +160,19 @@ assert.ok(slotNames.includes('main'), 'management page registered');
 assert.ok(slotNames.includes('shell.overlay'), 'overlay registered');
 assert.ok(styleElements.length === 1, 'stylesheet injected');
 assert.ok(styleElements[0].textContent.includes('.dsme-page'), 'stylesheet carries page rules');
+const menuIconSlots = registrations.filter((entry) => entry.spec.name === 'contextMenu.icon');
+assert.deepEqual(
+  menuIconSlots.map((entry) => entry.spec.key).sort(),
+  ['dsme.backup', 'dsme.delete', 'dsme.import', 'dsme.merge', 'dsme.move', 'dsme.preview', 'dsme.release', 'dsme.stop', 'dsme.undo'],
+  'every context-menu icon key is contributed through the official keyed icon slot',
+);
+for (const entry of menuIconSlots) {
+  const node = entry.component({ icon: { key: entry.spec.key } });
+  assert.equal(node.type, 'svg', entry.spec.key + ' renders an outline SVG');
+  assert.equal(node.props['data-dsme-icon'], entry.spec.key);
+  assert.equal(node.props.stroke, 'currentColor', entry.spec.key + ' inherits normal/danger menu colour');
+  assert.ok(node.children.length > 0 && node.children.every((child) => child.type === 'path' && typeof child.props.d === 'string'), entry.spec.key + ' has vector paths');
+}
 
 // The panel follows the active DSH locale, updates live without remounting,
 // and uses English as the deterministic fallback for unsupported UI locales.
@@ -189,6 +202,7 @@ assert.ok(sessionMenu && workspaceMenu, 'both context menus registered');
 const sessionActions = sessionMenu.resolve({ sessionId: 'abc', displayTitle: 'Demo' });
 assert.equal(Array.from(sessionActions, (action) => action.id).join(','), 'dsme.merge,dsme.move,dsme.backup,dsme.undo,dsme.stop,dsme.delete');
 for (const action of Array.from(sessionActions)) assert.equal(typeof action.run, 'function');
+assert.deepEqual(Array.from(sessionActions, (action) => action.icon && action.icon.key), ['dsme.merge', 'dsme.move', 'dsme.backup', 'dsme.undo', 'dsme.release', 'dsme.delete'], 'ordinary idle menu actions all carry icons');
 assert.ok(styleElements[0].textContent.includes('.dsme-merge-order'), 'stylesheet carries merge dialog rules');
 
 // The bulk "合并到" control sits immediately before "移动" in the action bar.
@@ -203,6 +217,7 @@ assert.ok(!source.includes('actionable'), 'the old regular-sessions-only selecti
 
 const workspaceActions = workspaceMenu.resolve({ workspaceId: 'w1', path: 'D:\\Work', displayTitle: 'Work' });
 assert.equal(Array.from(workspaceActions, (action) => action.id).join(','), 'dsme.import');
+assert.deepEqual(Array.from(workspaceActions, (action) => action.icon && action.icon.key), ['dsme.import'], 'workspace import carries an upload icon');
 
 assert.equal(sessionMenu.resolve({}).length, 0);
 assert.equal(workspaceMenu.resolve({}).length, 0);
@@ -358,6 +373,7 @@ assert.ok(source.includes('子智能体上下文将随所选父会话一并永�
 store.state = { ...selectState };
 const orphanMenu = Array.from(sessionMenu.resolve({ sessionId: selOrphanChild }));
 assert.deepEqual(orphanMenu.map((action) => action.id), ['dsme.backup', 'dsme.delete']);
+assert.deepEqual(orphanMenu.map((action) => action.icon && action.icon.key), ['dsme.backup', 'dsme.delete'], 'subagent menu keeps the same icon vocabulary');
 const orphanDelete = orphanMenu.find((action) => action.id === 'dsme.delete');
 assert.equal(orphanDelete.disabled, false, 'orphan subagent context is manually deletable from its context menu');
 assert.equal(orphanDelete.danger, true);
@@ -367,10 +383,12 @@ assert.deepEqual(Array.from(store.state.dialog.ids), [selOrphanChild]);
 store.state = { ...selectState };
 const liveChildMenu = Array.from(sessionMenu.resolve({ sessionId: selLiveChild }));
 assert.deepEqual(liveChildMenu.map((action) => action.id), ['dsme.backup', 'dsme.delete']);
+assert.deepEqual(liveChildMenu.map((action) => action.icon && action.icon.key), ['dsme.backup', 'dsme.delete']);
 assert.equal(liveChildMenu.find((action) => action.id === 'dsme.delete').disabled, true, 'a child whose parent still exists is not deleted alone');
 assert.match(liveChildMenu.find((action) => action.id === 'dsme.delete').label, /父会话/);
 const parentMenu = Array.from(sessionMenu.resolve({ sessionId: selParent }));
 assert.deepEqual(parentMenu.map((action) => action.id), ['dsme.merge', 'dsme.move', 'dsme.backup', 'dsme.undo', 'dsme.stop', 'dsme.delete']);
+assert.deepEqual(parentMenu.map((action) => action.icon && action.icon.key), ['dsme.merge', 'dsme.move', 'dsme.backup', 'dsme.undo', 'dsme.release', 'dsme.delete']);
 assert.equal(parentMenu.find((action) => action.id === 'dsme.delete').disabled, false);
 const runningChildMenu = Array.from(sessionMenu.resolve({ sessionId: selRunningChild }));
 assert.equal(runningChildMenu.find((action) => action.id === 'dsme.delete').disabled, true, 'running child is never deletable');
@@ -395,6 +413,7 @@ assert.equal(canStopSession(null), false);
 store.state = { ...heldState };
 const heldMenu = Array.from(sessionMenu.resolve({ sessionId: selHeldRoot }));
 assert.deepEqual(heldMenu.map((action) => action.id), ['dsme.merge', 'dsme.move', 'dsme.backup', 'dsme.undo', 'dsme.stop', 'dsme.delete'], 'held row keeps normal actions first and all red actions together');
+assert.deepEqual(heldMenu.map((action) => action.icon && action.icon.key), ['dsme.merge', 'dsme.move', 'dsme.backup', 'dsme.undo', 'dsme.release', 'dsme.delete'], 'held release uses the open-padlock glyph');
 const heldAction = heldMenu.find((action) => action.id === 'dsme.stop');
 assert.equal(heldAction.danger, true);
 assert.match(heldAction.label, /释放被占用的会话/, 'held row menu uses release wording');
@@ -405,6 +424,7 @@ assert.deepEqual(Array.from(store.state.dialog.ids), [selHeldRoot]);
 store.state = { ...selectState };
 const runningRootMenu = Array.from(sessionMenu.resolve({ sessionId: selRunningRoot }));
 assert.deepEqual(runningRootMenu.map((action) => action.id), ['dsme.merge', 'dsme.move', 'dsme.backup', 'dsme.undo', 'dsme.stop', 'dsme.delete'], 'running ordinary row keeps one stable menu order');
+assert.deepEqual(runningRootMenu.map((action) => action.icon && action.icon.key), ['dsme.merge', 'dsme.move', 'dsme.backup', 'dsme.undo', 'dsme.stop', 'dsme.delete'], 'running stop uses the stop-square glyph');
 const stopAction = runningRootMenu.find((action) => action.id === 'dsme.stop');
 assert.equal(stopAction.danger, true);
 assert.equal(typeof stopAction.run, 'function');
@@ -647,6 +667,7 @@ assert.equal(canUndoSession(null), false);
 store.state = { ...selectState, sessions: [...selectState.sessions, archivedIdle] };
 const archivedMenu = Array.from(sessionMenu.resolve({ sessionId: archivedIdle.id }));
 assert.deepEqual(archivedMenu.map((action) => action.id), ['dsme.preview', 'dsme.merge', 'dsme.move', 'dsme.backup', 'dsme.undo', 'dsme.stop', 'dsme.delete']);
+assert.deepEqual(archivedMenu.map((action) => action.icon && action.icon.key), ['dsme.preview', 'dsme.merge', 'dsme.move', 'dsme.backup', 'dsme.undo', 'dsme.release', 'dsme.delete'], 'archived preview carries the eye icon and every other action stays aligned');
 archivedMenu.find((action) => action.id === 'dsme.preview').run();
 assert.equal(store.state.dialog.kind, 'preview');
 assert.equal(store.state.dialog.id, archivedIdle.id);
