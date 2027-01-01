@@ -55,10 +55,12 @@ An enhanced session-management plugin for DeepSeek Harness (DSH): brings session
 - **Backup and atomic replacement**: before undo, the original log bytes are backed up beside it as `.undo-backup-<timestamp>.bak`; the log is then atomically replaced and verified. Encoding or write failures attempt to restore the original. After a successful undo, the renderer alone reloads with `window.location.reload()`, the same refresh protocol as `dsh-desktop-power-menu`; the host and session logs stay running. The remounted manager immediately reads the fresh list and shows the new title, size, held state and available actions, with no manual refresh needed. If the reload call throws, it falls back to a forced fresh list read and a warning. A non-archived session is announced again to DSH so it can be opened directly and may show as Held again afterwards; Open works directly without releasing first. An archived session stays archived.
 - **One-step undo for Held sessions**: a Held ordinary session also shows **Undo**, and its confirmation button reads **Release hold and undo**. One confirmation first releases this process's live holder and write handle, then performs the undo, with no separate manual release step. Running sessions must be stopped first; subagent and side contexts cannot be undone individually.
 - **Fixed action slots, context-menu groups and icons**: every row keeps four action columns in the fixed order Open, Preview, Undo, Release (Stop while running). Running, Held and Archived badges sit beside the title instead of inside the button strip. Unavailable actions remain in place, greyed out rather than disappearing, so columns stay aligned and a Held row never pushes Release out. The context menu puts normal white actions first (Preview when archived, Merge, Move, Backup) and groups all red danger actions at the end (Undo, Release/Stop, Delete), with permanent Delete always last. Every menu item carries a semantic, theme-aware outline icon, and workspace Import has an upload icon as well.
+- **Open file location**: the session table keeps the original four action slots with no fifth column; the former Open button becomes Location. Clicking it asks the host to resolve the real log from the session id and reveal it in the system file manager (Explorer selects the log on Windows, Finder reveals it on macOS, and the containing directory opens on Linux). Open conversations from the native sidebar or by double-clicking a row. Paths supplied by a request are never accepted; only a currently locatable session id is used. Saved logs remain locatable for archived sessions, subagent contexts and running sessions, and failures are reported with a clear message.
+- **Reveal backup archives from pending details**: every row in the Sync page's pending locally-deleted main-session list has an Open file location button at the right. The host resolves the archive zip purely from the pending session id and the configured backup index, then asks the system file manager to reveal and select that archive. Only real pending main sessions are eligible; subagent contexts, other sessions and paths supplied by a request are rejected. A missing or not-yet-downloaded archive produces an explicit message.
 
 ### Merge sessions
 
-- Merge one or more source sessions into a new session in chronological effective-time order. The target session's title becomes the result title; originals can be kept or removed.
+- Merge one or more source sessions into a new session in chronological effective-time order. The target session's title becomes the result title; originals can be kept or removed. When originals are not kept, a non-running but Held original is first released from this process's live holder and write handle before permanent deletion. A still-running original, or one whose release cannot be confirmed, is never silently stopped or discarded: it is kept and reported in the merge result.
 - Each participant first drops its trailing unfinished failed turns before its effective range is calculated. Effective ranges must not overlap, and newer sessions belong later in the order.
 - The result keeps the chosen Agent preset actually used by the participants and still available locally, borrowing the first compatible source's initial system prompt as its environment head when needed.
 - Persistent metadata needed by change requests, tool calls and bindings, subagent catalogs, timeline plugin records, goals, todos, approvals, tool results and conversation text is preserved. Source logs are never rewritten.
@@ -83,6 +85,7 @@ An enhanced session-management plugin for DeepSeek Harness (DSH): brings session
 - When the missing workspace shares a main directory on DSH 0.4, a new workspace is created in an isolated temporary directory and its environment resource is pointed at the shared directory; the temporary directory is then removed. Existing workspaces are never renamed or merged. Directory restore keeps only the workspace's own main directory and never copies in another workspace's directories.
 - Backups store only each workspace's own environment and directories. Polluted manifests written by older versions are sanitized during restore from per-session archives, and the next successful backup repairs them without repacking unchanged logs.
 - Backups retain untitled subagent contexts, parent linkage and content, while membership contains regular roots only. The deletion policy can remove remote archives or keep remote files.
+- **Pending local deletions** reflect only real pending work. Once both the remote archive and index entry are gone, obsolete tombstones self-heal and the next successful backup persists the cleanup; a same-fingerprint session that reappears locally also has its `deleted` flag cleared. Deleting the plugin's `state` directory is no longer needed to reset the count. The Sync status card also lists main sessions that still exist in the backup but are missing locally, showing the session name, owning workspace, workspace folder and last-modified time so the archive can be located easily; subagent contexts are counted in the total only and are not mixed into the main-session list.
 - Git sync needs `git` installed locally. OneDrive sync uses a dedicated subfolder of the detected OneDrive root, with folder browsing or a typed path. Configure repository, path and connection state on the **Sync** tab and test the connection first.
 
 ### Startup self-check and repair
@@ -127,7 +130,7 @@ npm pack
 dsh plugin --profile <profile> add .\dsh-session-manager-enhanced-<version>.tgz
 ```
 
-Read the verification workflow in [docs/Development.en.md](docs/Development.en.md) before releasing. Version summaries and the detailed feature development log are both in that document; alpha-branch release notes are in [docs/release-notes-v0.4.9-alpha.1.md](docs/release-notes-v0.4.9-alpha.1.md).
+Read the verification workflow in [docs/Development.en.md](docs/Development.en.md) before releasing. Version summaries and the detailed feature development log are both in that document; alpha-branch release notes are in [docs/release-notes-v0.4.10-alpha.1.md](docs/release-notes-v0.4.10-alpha.1.md).
 
 ## Install
 
@@ -136,15 +139,15 @@ Read the verification workflow in [docs/Development.en.md](docs/Development.en.m
 **From a GitHub prerelease asset**
 
 ```sh
-dsh plugin --profile <profile> add https://github.com/SangonomiyaSomi/dsh-session-manager-enhanced/releases/download/v0.4.9-alpha.1/dsh-session-manager-enhanced-0.4.9-alpha.1.tgz
+dsh plugin --profile <profile> add https://github.com/SangonomiyaSomi/dsh-session-manager-enhanced/releases/download/v0.4.10-alpha.1/dsh-session-manager-enhanced-0.4.10-alpha.1.tgz
 ```
 
 **From a local tgz**
 
-Choose the local `dsh-session-manager-enhanced-0.4.9-alpha.1.tgz` from the DSH plugin page, or run:
+Choose the local `dsh-session-manager-enhanced-0.4.10-alpha.1.tgz` from the DSH plugin page, or run:
 
 ```sh
-dsh plugin --profile <profile> add <local-path>\dsh-session-manager-enhanced-0.4.9-alpha.1.tgz
+dsh plugin --profile <profile> add <local-path>\dsh-session-manager-enhanced-0.4.10-alpha.1.tgz
 ```
 
 Restart DSH after installing or updating. Back up `.dsh/sessions`, `.dsh/storages` and your sync repository first.

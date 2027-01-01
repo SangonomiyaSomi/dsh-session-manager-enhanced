@@ -351,6 +351,136 @@ test('host merge: keepOriginals=false deletes every participating original after
   assert.ok(!host.registry.headers.has('session-B'))
 })
 
+test('host merge: keepOriginals=false releases idle held originals before deleting them', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'dsme-merge-held-delete-'))
+  const ws = join(root, 'ws')
+  await mkdir(ws, { recursive: true })
+  const host = makeHost(root, [ws])
+  t.after(async () => { await rm(root, { recursive: true, force: true }) })
+  await writeSession(root, buildSession('session-A', { title: 'A', cwd: ws, turns: [{ user: 'qa', reply: 'ra' }] }))
+  await writeSession(root, buildSession('session-B', { title: 'B', cwd: ws, turns: [{ user: 'qb', reply: 'rb' }] }))
+  const entity = host.registry.get(ws)
+  entity.sessionIds.push('session-A', 'session-B')
+
+  const activeWriters = new Set(['session-A', 'session-B'])
+  const disposed = []
+  const detached = []
+  const sessionA = { id: 'session-A' }
+  const sessionB = { id: 'session-B' }
+  const agentEntryA = {
+    id: 'session-A',
+    agent: {
+      status: 'idle',
+      session: sessionA,
+      async dispose() {
+        disposed.push('session-A')
+        activeWriters.delete('session-A')
+        agents.store.delete('session-A')
+      },
+    },
+  }
+  const agents = {
+    store: new Map([['session-A', agentEntryA]]),
+    get(id) { return this.store.get(id)?.agent },
+    detachEntered(entry) { this.store.delete(entry.id) },
+  }
+  const sessions = {
+    store: new Map(),
+    get(id) { return this.store.get(id)?.session },
+  }
+  sessions.store.set('session-A', {
+    id: 'session-A', session: sessionA,
+    detach() { detached.push('session-A'); this.store.delete('session-A') },
+  })
+  sessions.store.set('session-B', {
+    id: 'session-B', session: sessionB,
+    detach() {
+      detached.push('session-B')
+      activeWriters.delete('session-B')
+      this.store.delete('session-B')
+    },
+  })
+  for (const entry of sessions.store.values()) entry.store = sessions.store
+  host.services.agents = agents
+  host.services.sessions = sessions
+  host.services.sessionPersistence.reserveDeletion = async id => {
+    if (activeWriters.has(id)) {
+      const error = new Error(`session "${id}" is already owned by an active write handle`)
+      error.name = 'SessionAlreadyOwnedError'
+      throw error
+    }
+    return {
+      async release() {},
+      async delete() { await rm(join(root, 'sessions', projectKey(ws), encodeSegment(id)), { recursive: true, force: true }) },
+    }
+  }
+
+  // Keeping originals never releases their live holders.
+  const kept = await host.call('merge', { sourceIds: ['session-B'], targetId: 'session-A', preset: 'standard', keepOriginals: true, targetPath: ws })
+  assert.equal(kept.status, 200, JSON.stringify(kept.json))
+  assert.deepEqual(kept.json.deleted, [])
+  assert.deepEqual(kept.json.releasedHeld, [])
+  assert.equal(activeWriters.size, 2)
+  assert.deepEqual(disposed, [])
+  assert.deepEqual(detached, [])
+  assert.equal((await host.listLogs()).filter(entry => entry.header.id === 'session-A' || entry.header.id === 'session-B').length, 2)
+
+  const merged = await host.call('merge', { sourceIds: ['session-B'], targetId: 'session-A', preset: 'standard', keepOriginals: false, targetPath: ws })
+  assert.equal(merged.status, 200, JSON.stringify(merged.json))
+  assert.equal(merged.json.ok, true)
+  assert.deepEqual([...merged.json.deleted].sort(), ['session-A', 'session-B'])
+  assert.deepEqual([...merged.json.releasedHeld].sort(), ['session-A', 'session-B'])
+  assert.deepEqual(merged.json.warnings, [])
+  assert.deepEqual(disposed, ['session-A'], 'an idle Agent with public dispose() is released')
+  assert.ok(detached.includes('session-B'), 'a published Session holding the writer alone is detached')
+  assert.equal(activeWriters.size, 0)
+  const remaining = await host.listLogs()
+  assert.equal(remaining.some(entry => entry.header.id === 'session-A' || entry.header.id === 'session-B'), false, 'both held originals are actually deleted')
+  assert.equal(remaining.filter(entry => entry.header.id === merged.json.session.id).length, 1)
+  assert.equal(entity.sessionIds.includes('session-A'), false)
+  assert.equal(entity.sessionIds.includes('session-B'), false)
+})
+
+test('host merge: a held original that cannot be released is kept and reported without failing the merged session', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'dsme-merge-held-fail-'))
+  const ws = join(root, 'ws')
+  await mkdir(ws, { recursive: true })
+  const host = makeHost(root, [ws])
+  t.after(async () => { await rm(root, { recursive: true, force: true }) })
+  await writeSession(root, buildSession('session-A', { title: 'A', cwd: ws, turns: [{ user: 'qa', reply: 'ra' }] }))
+  await writeSession(root, buildSession('session-B', { title: 'B', cwd: ws, turns: [{ user: 'qb', reply: 'rb' }] }))
+  const sessionB = { id: 'session-B' }
+  const stuckSessionEntry = {
+    id: 'session-B', session: sessionB,
+    detach() { throw new Error('simulated refusal to detach the published Session') },
+  }
+  host.services.sessions = {
+    store: new Map([['session-B', stuckSessionEntry]]),
+    get(id) { return this.store.get(id)?.session },
+  }
+  host.services.sessionPersistence.reserveDeletion = async id => {
+    if (id === 'session-B') {
+      const error = new Error('session is already owned by an active write handle')
+      error.name = 'SessionAlreadyOwnedError'
+      throw error
+    }
+    return {
+      async release() {},
+      async delete() { await rm(join(root, 'sessions', projectKey(ws), encodeSegment(id)), { recursive: true, force: true }) },
+    }
+  }
+  const merged = await host.call('merge', { sourceIds: ['session-B'], targetId: 'session-A', preset: 'standard', keepOriginals: false, targetPath: ws })
+  assert.equal(merged.status, 200, JSON.stringify(merged.json))
+  assert.equal(merged.json.ok, true)
+  assert.deepEqual(merged.json.deleted, ['session-A'])
+  assert.deepEqual(merged.json.releasedHeld, [])
+  assert.ok(merged.json.warnings.some(warning => warning.includes('delete session-B') && warning.includes('Could not release')), JSON.stringify(merged.json.warnings))
+  const logs = await host.listLogs()
+  assert.ok(logs.some(entry => entry.header.id === 'session-B'), 'the held original is retained when its writer cannot be released')
+  assert.ok(logs.some(entry => entry.header.id === merged.json.session.id), 'the merged session remains usable')
+  assert.equal(logs.some(entry => entry.header.id === 'session-A'), false)
+})
+
 test('host merge: invalid requests are rejected without writing or deleting anything', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'dsme-merge-errors-'))
   const ws = join(root, 'ws')

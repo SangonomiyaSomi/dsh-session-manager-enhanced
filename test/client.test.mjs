@@ -55,6 +55,8 @@ let deleteResponse = { status: 200, payload: { ok: true, results: [] } };
 let moveResponse = { status: 200, payload: { ok: true, results: [] } };
 let previewResponse = { status: 200, payload: { ok: true, session: {}, preview: { readOnly: true, items: [], stats: {} } } };
 let undoResponse = { status: 200, payload: { ok: true, plan: { keptEvents: 7, target: { turn: 0 } }, session: {} } };
+let revealResponse = { status: 200, payload: { ok: true, revealed: true, directory: 'C:\\logs\\session-a' } };
+let revealBackupResponse = { status: 200, payload: { ok: true, revealed: true, directory: 'D:\\Backup\\workspaces\\ws\\sessions', file: 'session-main-new.zip' } };
 sandbox.fetch = async function (url, init) {
   const body = init && typeof init.body === 'string' ? JSON.parse(init.body) : null;
   fetchCalls.push({ url: String(url), body });
@@ -75,6 +77,12 @@ sandbox.fetch = async function (url, init) {
   } else if (String(url).endsWith('/undo')) {
     status = undoResponse.status;
     payload = undoResponse.payload;
+  } else if (String(url).endsWith('/sync/reveal')) {
+    status = revealBackupResponse.status;
+    payload = revealBackupResponse.payload;
+  } else if (String(url).endsWith('/reveal')) {
+    status = revealResponse.status;
+    payload = revealResponse.payload;
   } else if (String(url).endsWith('/list')) {
     payload = queuedLists.length > 0
       ? await queuedLists.shift()
@@ -88,7 +96,7 @@ sandbox.fetch = async function (url, init) {
 // bundle's public shape. The injected statement only reads factory bindings.
 const testableSource = source.replace(
   '    function visibleSessions(state) {',
-  '    window.__dsmeTestHooks = { visibleSessions: visibleSessions, sessionMatchesFilters: sessionMatchesFilters, initialState: initialState, store: store, sessionSelectionModel: sessionSelectionModel, selectAllIds: selectAllIds, dependentContextIds: dependentContextIds, canStopSession: canStopSession, canUndoSession: canUndoSession, refresh: refresh, stopSessions: stopSessions, deleteSessions: deleteSessions, runUndo: runUndo, StopDialog: StopDialog, PreviewDialog: PreviewDialog, UndoDialog: UndoDialog, formatTimestamp: formatTimestamp, workspaceDirectoryPaths: workspaceDirectoryPaths, MoveDialog: MoveDialog, moveSessions: moveSessions, normalizeUiLocale: normalizeUiLocale, syncLocale: syncLocale, currentUiLocale: function () { return appLocale; }, L: L };\n    function visibleSessions(state) {',
+  '    window.__dsmeTestHooks = { visibleSessions: visibleSessions, sessionMatchesFilters: sessionMatchesFilters, initialState: initialState, store: store, sessionSelectionModel: sessionSelectionModel, selectAllIds: selectAllIds, dependentContextIds: dependentContextIds, canStopSession: canStopSession, canUndoSession: canUndoSession, refresh: refresh, stopSessions: stopSessions, deleteSessions: deleteSessions, runUndo: runUndo, revealSessionFile: revealSessionFile, revealBackupArchive: revealBackupArchive, StopDialog: StopDialog, PreviewDialog: PreviewDialog, UndoDialog: UndoDialog, SyncTab: SyncTab, formatTimestamp: formatTimestamp, workspaceDirectoryPaths: workspaceDirectoryPaths, MoveDialog: MoveDialog, moveSessions: moveSessions, normalizeUiLocale: normalizeUiLocale, syncLocale: syncLocale, currentUiLocale: function () { return appLocale; }, L: L };\n    function visibleSessions(state) {',
 );
 assert.notEqual(testableSource, source, 'pure session-view hooks located');
 vm.runInNewContext(testableSource, sandbox, { filename: 'lib/client.js' });
@@ -475,7 +483,7 @@ assert.ok(source.includes("canStopSession(session)"), 'row gates the Stop/Releas
 assert.ok(source.includes("postJson('stop', { ids: ids, confirm: true })"), 'client sends explicit confirmation to the host');
 assert.ok(source.includes("Badge({ tone: 'held' }, L('占用中', 'Held'))"), 'held rows render the occupied badge');
 assert.ok(source.includes("L('释放', 'Release')"), 'held rows expose the row release button');
-assert.ok(source.includes("Open this session (available while held; no need to release first)"), 'held rows keep an explicit Open action without releasing the live hold');
+assert.ok(!source.includes("Open this session (available while held; no need to release first)"), 'the old Open-session row action is gone; held rows keep a File location action that does not release the live hold');
 assert.ok(source.includes("if (event.target.closest('button, a, select, label')) return;"), 'double-click reaches the row when it starts on the checkbox or plain row content, while real buttons keep their own behavior');
 assert.ok(source.includes("L('释放被占用的会话…', 'Release held session…')"), 'held menu uses release wording');
 assert.ok(source.includes("L('释放会话占用（若被锁）…', 'Release session hold (if locked)…')"), 'other ordinary rows keep the recovery release entry');
@@ -648,7 +656,7 @@ assert.match(store.state.toast.message, /已移动 1 个会话/, 'the root resul
 // ---------------------------------------------------------------------------
 // v0.4.9-alpha.1 build 2: read-only archived preview and one-turn undo.
 // ---------------------------------------------------------------------------
-const { canUndoSession, runUndo, PreviewDialog, formatTimestamp } = hooks;
+const { canUndoSession, runUndo, revealSessionFile, revealBackupArchive, PreviewDialog, formatTimestamp } = hooks;
 assert.notEqual(formatTimestamp(1798520242088), '—', 'numeric event timestamps from real DSH logs render as local date/time');
 assert.notEqual(formatTimestamp('2026-12-30T11:36:37.000Z'), '—');
 const archivedIdle = {
@@ -702,7 +710,7 @@ const rowSlotsEnd = source.indexOf('      const body = sessions.length', rowSlot
 assert.ok(rowSlotsStart > 0 && rowSlotsEnd > rowSlotsStart, 'fixed row action block found');
 const rowSlots = source.slice(rowSlotsStart, rowSlotsEnd);
 const slotLabels = [
-  "}, L('打开', 'Open')),",
+  "}, L('文件位置', 'Location')),",
   "}, L('预览', 'Preview')),",
   "}, L('撤回', 'Undo')),",
   "}, running ? L('停止', 'Stop') : L('释放', 'Release'))));",
@@ -713,10 +721,15 @@ for (const label of slotLabels) {
   assert.ok(at > lastSlot, 'row action slots stay in fixed order: ' + label);
   lastSlot = at;
 }
-for (const guard of ['disabled: !canOpen', 'disabled: !canPreview', 'disabled: !undoable', 'disabled: !stoppable']) {
+for (const guard of ['disabled: state.revealing === session.id', 'disabled: !canPreview', 'disabled: !undoable', 'disabled: !stoppable']) {
   assert.ok(rowSlots.includes(guard), 'unavailable row action stays rendered but disabled: ' + guard);
 }
 assert.ok(source.includes('grid-template-columns: repeat(4, minmax(0, 1fr))'), 'four equal-width action columns align every row');
+assert.ok(source.includes('30px minmax(160px, 1fr) 120px 60px 112px 240px'), 'the main table uses the original four-slot grid with no separate fifth file-location column');
+assert.ok(rowSlots.includes("className: 'dsme-file-location'") && rowSlots.includes("ariaLabel: L('打开文件所在位置', 'Open file location')") && rowSlots.includes('revealSessionFile(session.id)'), 'the first slot repurposes the former Open button to reveal the session log location');
+assert.ok(!rowSlots.includes('openSessionById'), 'ordinary row action buttons no longer open sessions from the manager');
+assert.ok(source.includes("L('会话操作', 'Session actions')") && !source.includes("L('文件位置', 'File location')"), 'the session table has only the session actions header, not a separate file-location column');
+assert.ok(!source.includes('dsme-reveal-file'), 'the temporary fifth-column reveal button was removed');
 assert.ok(!rowSlots.includes('Badge('), 'status badges do not occupy or squeeze the fixed four action slots');
 const nameCellStart = source.indexOf("h('div', { className: 'dsme-name' }");
 const nameCellEnd = source.indexOf('session.subagent === true', nameCellStart);
@@ -747,6 +760,45 @@ assert.equal(store.state.toast.tone, 'info');
 assert.match(store.state.toast.message, /已解除原占用并撤回/);
 assert.equal(store.state.busy, null);
 
+fetchCalls.length = 0;
+revealResponse = { status: 200, payload: { ok: true, revealed: true, directory: 'C:\\logs\\session-a', file: 'session.jsonl.zstd' } };
+const revealed = await revealSessionFile('session-a');
+assert.equal(revealed.ok, true);
+assert.equal(fetchCalls.length, 1);
+assert.equal(fetchCalls[0].url, '/api/session-manager-enhanced/reveal');
+assert.deepEqual(fetchCalls[0].body, { id: 'session-a' }, 'only the session id is sent; paths are resolved by the host');
+assert.equal(store.state.revealing, null);
+assert.equal(store.state.toast.tone, 'info');
+assert.match(store.state.toast.message, /已在文件管理器中显示会话文件.*session-a/);
+
+fetchCalls.length = 0;
+revealResponse = { status: 500, payload: { ok: false, error: { code: 'reveal-failed', message: 'no file manager' } } };
+assert.equal(await revealSessionFile('session-a'), null);
+assert.equal(fetchCalls.length, 1);
+assert.equal(store.state.revealing, null);
+assert.equal(store.state.toast.tone, 'error');
+assert.match(store.state.toast.message, /无法打开文件所在位置.*no file manager/);
+
+// Pending local-deletion rows reveal the archive zip, not the session log.
+fetchCalls.length = 0;
+revealBackupResponse = { status: 200, payload: { ok: true, revealed: true, directory: 'D:\\Backup\\workspaces\\ws\\sessions', file: 'session-main-new.zip' } };
+const revealedArchive = await revealBackupArchive('session-main-new');
+assert.equal(revealedArchive.ok, true);
+assert.equal(fetchCalls.length, 1);
+assert.equal(fetchCalls[0].url, '/api/session-manager-enhanced/sync/reveal');
+assert.deepEqual(fetchCalls[0].body, { id: 'session-main-new' }, 'only the pending main-session id is sent; the archive path is resolved by the host from the configured backup index');
+assert.equal(store.state.revealingBackup, null);
+assert.equal(store.state.toast.tone, 'info');
+assert.match(store.state.toast.message, /已在文件管理器中显示备份归档文件.*D:\\Backup/);
+
+fetchCalls.length = 0;
+revealBackupResponse = { status: 404, payload: { ok: false, error: { code: 'archive-missing', message: 'archive zip not downloaded yet' } } };
+assert.equal(await revealBackupArchive('session-main-new'), null);
+assert.equal(fetchCalls.length, 1);
+assert.equal(store.state.revealingBackup, null);
+assert.equal(store.state.toast.tone, 'error');
+assert.match(store.state.toast.message, /无法打开备份归档所在位置.*archive zip not downloaded yet/);
+
 // Undo uses the same renderer-only refresh as dsh-desktop-power-menu:
 // window.location.reload(). This discards every stale in-flight renderer
 // request and remounts the manager against the fresh host list.
@@ -769,6 +821,66 @@ assert.equal(store.state.toast.tone, 'error');
 assert.match(store.state.toast.message, /占用中/);
 assert.equal(fetchCalls.length, 1, 'failed combined undo refreshes nothing and does not claim success');
 assert.equal(store.state.busy, null);
+
+// Sync status lists main sessions that exist in the backup but not locally,
+// with their human-readable title, owning workspace, workspace folder and time.
+const { SyncTab } = hooks;
+assert.equal(typeof SyncTab, 'function');
+hooks.syncLocale('zh');
+const pendingRows = [
+  {
+    id: 'session-main-new', title: '编写 Vibe 项目计划', workspaceTitle: 'Vibe Coding',
+    workspacePath: 'D:\\Work\\Vibe Coding', archived: false, updatedAt: '2027-01-01T04:00:00.000Z',
+  },
+  {
+    id: 'session-main-old', title: '归档整理', workspaceTitle: 'DeepSeek Harness',
+    workspacePath: 'D:\\Work\\Harness', archived: true, updatedAt: '2026-12-31T03:30:00.000Z',
+  },
+];
+const syncBase = {
+  configured: true,
+  config: { provider: 'onedrive', syncPreferences: true, branch: 'main', localDir: 'D:\\Backup' },
+  locked: false,
+  index: { sessions: 3, updatedAt: '2027-01-01T05:00:00.000Z' },
+  state: {
+    lastBackup: '2027-01-01T05:00:00.000Z', lastRestore: null, pendingPush: false,
+    deleted: 3, pendingDeletions: pendingRows,
+  },
+  repo: { provider: 'onedrive', initialized: true, localDir: 'D:\\Backup', root: 'D:\\OneDrive' },
+  oneDrive: { roots: ['D:\\OneDrive'], currentRoot: 'D:\\OneDrive', suggestedDir: 'D:\\OneDrive\\dsh-sync' },
+  preferences: null,
+};
+store.state = { ...initialState, sync: syncBase, syncLoading: false, syncError: null, workspaces: [], cache: null };
+const syncView = SyncTab();
+const syncViewText = collectText(syncView);
+assert.match(syncViewText, /备份中存在但本地不存在的主会话（待确认）：2/, 'pending list has a clear section title and visible main-session count');
+for (const label of ['会话名称', '所属工作区', '工作区目录', '上次修改时间', '操作']) assert.ok(syncViewText.includes(label), 'pending list shows column ' + label);
+for (const row of pendingRows) {
+  for (const value of [row.title, row.workspaceTitle, row.workspacePath, row.id, hooks.formatTimestamp(row.updatedAt)]) {
+    assert.ok(syncViewText.includes(value), 'pending rows include ' + value);
+  }
+}
+assert.match(syncViewText, /已归档/, 'archived main sessions remain identifiable');
+assert.match(syncViewText, /待确认计数还包含子智能体上下文；此清单只显示主会话。/, 'total-versus-main-session difference is explained when subagent contexts are also pending');
+assert.equal(findNodes(syncView, node => node.props && node.props.className === 'dsme-pending-row').length, 2, 'only the two main-session details are rendered in the pending table');
+const pendingRevealButtons = findNodes(syncView, node => node.type === 'button' && node.props && String(node.props.className || '').includes('dsme-pending-reveal'));
+assert.equal(pendingRevealButtons.length, 2, 'each pending main session has its own reveal-location button');
+for (const button of pendingRevealButtons) {
+  assert.match(collectText(button), /打开文件所在位置/);
+  assert.match(button.props.title, /备份归档文件所在位置/);
+  assert.equal(button.props['aria-label'], '打开文件所在位置');
+  assert.equal(button.props.disabled, false);
+  assert.equal(typeof button.props.onClick, 'function');
+}
+assert.ok(source.includes("postJson('sync/reveal', { id: id })"), 'pending row button reveals the configured backup archive through the dedicated sync route');
+assert.ok(source.includes('grid-template-columns: minmax(190px, 1.15fr) minmax(110px, 0.65fr) minmax(230px, 1.35fr) 146px 158px'), 'pending table provides a dedicated rightmost action column for the full reveal button label');
+
+store.state = {
+  ...initialState,
+  sync: { ...syncBase, state: { lastBackup: syncBase.state.lastBackup, lastRestore: null, pendingPush: false, deleted: 0, pendingDeletions: [] } },
+  syncLoading: false, syncError: null, workspaces: [], cache: null,
+};
+assert.equal(collectText(SyncTab()).includes('备份中存在但本地不存在的主会话'), false, 'the pending-details table is omitted when nothing is pending');
 
 store.state = { ...initialState };
 

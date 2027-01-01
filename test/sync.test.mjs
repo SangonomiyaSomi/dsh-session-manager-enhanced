@@ -4,7 +4,7 @@ import { execFileSync } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { chmod, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { readArchive } from '../lib/archive.js'
 import { decodeLog, encodeLog, encodeSegment, projectKey } from '../lib/log-format.js'
@@ -13,6 +13,7 @@ import {
   buildSessionPackage,
   configFile,
   indexFile,
+  locatePendingDeletionArchive,
   preferencesFile,
   readIndex,
   readPreferences,
@@ -22,6 +23,7 @@ import {
   saveLocalPreferencesFromView,
   scanLocalSessions,
   stateFile,
+  syncStatus,
   testConnection,
   writeConfig,
 } from '../lib/sync.js'
@@ -261,7 +263,104 @@ test('deletion keep and delete modes update the index and tombstones', async () 
   const removed = await runBackup({ ...ctx.config, deleteMode: 'delete' }, options(ctx))
   assert.equal(removed.counts.removed, 1)
   assert.equal(Boolean((await readIndex(ctx.repo)).sessions[id]), false)
-  assert.equal((await readState(ctx.repo)).sessions[id].deleted, true)
+  assert.equal((await readState(ctx.repo)).sessions[id], undefined, 'delete mode clears the tombstone once the remote entry is gone')
+})
+
+test('pending local deletions self-heal stale tombstones and clear when a session returns', async () => {
+  const ctx = await setup()
+  const present = 'session-present'
+  await writeSession(ctx, present, 'present')
+  await writeRegistry(ctx, [present])
+  await runBackup(ctx.config, options(ctx))
+  const statePath = stateFile(ctx.repo)
+  const legacy = JSON.parse(await readFile(statePath, 'utf8'))
+  legacy.sessions['session-legacy-ghost'] = {
+    hash: 'legacy-hash', remoteHash: 'legacy-hash', archived: false, deleted: true,
+    archivePath: 'workspaces/legacy/sessions/session-legacy-ghost.zip',
+  }
+  await writeFile(statePath, JSON.stringify(legacy, null, 2))
+
+  const before = await syncStatus(ctx.config, options(ctx))
+  assert.equal(before.state.deleted, 0, 'status ignores tombstones whose remote archive/index entry is already gone')
+  assert.equal(JSON.parse(await readFile(statePath, 'utf8')).sessions['session-legacy-ghost'].deleted, true, 'status remains read-only')
+  const healed = await runBackup(ctx.config, options(ctx))
+  assert.equal(healed.ok, true)
+  assert.equal((await readState(ctx.repo)).sessions['session-legacy-ghost'], undefined, 'next successful backup persists the legacy tombstone cleanup')
+
+  const returned = 'session-returns'
+  await writeSession(ctx, returned, 'identical content')
+  await writeRegistry(ctx, [present, returned])
+  await runBackup(ctx.config, options(ctx))
+  await deleteLocal(ctx, returned)
+  await runBackup(ctx.config, options(ctx))
+  assert.equal((await readState(ctx.repo)).sessions[returned].deleted, true, 'a keep-mode tombstone is real while the remote still holds the session')
+  assert.equal((await syncStatus(ctx.config, options(ctx))).state.deleted, 1, 'only the real pending deletion is counted')
+
+  // The same session appears locally again with the unchanged archive fingerprint.
+  await writeSession(ctx, returned, 'identical content')
+  const back = await runBackup(ctx.config, options(ctx))
+  assert.equal(back.ok, true)
+  assert.equal((await readState(ctx.repo)).sessions[returned].deleted, false, 'an unchanged local session clears its stale deleted flag')
+  assert.equal((await syncStatus(ctx.config, options(ctx))).state.deleted, 0, 'pending count drops back to zero')
+})
+
+test('pending local deletion details describe main sessions only with workspace and modification time', async () => {
+  const ctx = await setup()
+  const vibeRoot = 'session-vibe-root'
+  const dshRoot = 'session-dsh-root'
+  const child = 'child-vibe-0001'
+  await writeModernRoot(ctx, vibeRoot, '编写 Vibe 项目计划')
+  await writeModernRoot(ctx, dshRoot, '整理默认工作区')
+  await writeModernSubagent(ctx, child, vibeRoot)
+  await writeModernRegistry(ctx, [
+    { id: 'ws-vibe', title: 'Vibe Coding', directories: [ctx.workspace], sessionIds: [vibeRoot] },
+    { id: 'ws-dsh', title: 'DeepSeek Harness', directories: [ctx.workspace], sessionIds: [dshRoot] },
+  ])
+  const backup = await runBackup(ctx.config, options(ctx))
+  assert.equal(backup.ok, true, JSON.stringify(backup.errors))
+  const indexPath = indexFile(ctx.repo)
+  const index = JSON.parse(await readFile(indexPath, 'utf8'))
+  index.sessions[vibeRoot].updatedAt = '2027-01-01T03:00:00.000Z'
+  index.sessions[dshRoot].updatedAt = '2027-01-01T04:00:00.000Z'
+  await writeFile(indexPath, JSON.stringify(index, null, 2))
+  await deleteLocal(ctx, vibeRoot)
+  await deleteLocal(ctx, dshRoot)
+  await rm(join(ctx.sessions, projectKey(ctx.workspace), encodeSegment(child)), { recursive: true, force: true })
+  await runBackup(ctx.config, options(ctx))
+
+  const status = await syncStatus(ctx.config, options(ctx))
+  assert.equal(status.state.deleted, 3, 'the total also counts the subagent tombstone')
+  assert.deepEqual(status.state.pendingDeletions, [
+    {
+      id: dshRoot,
+      title: '整理默认工作区',
+      workspaceTitle: 'DeepSeek Harness',
+      workspacePath: ctx.workspace,
+      archived: false,
+      updatedAt: '2027-01-01T04:00:00.000Z',
+    },
+    {
+      id: vibeRoot,
+      title: '编写 Vibe 项目计划',
+      workspaceTitle: 'Vibe Coding',
+      workspacePath: ctx.workspace,
+      archived: false,
+      updatedAt: '2027-01-01T03:00:00.000Z',
+    },
+  ], 'main session rows carry title, owning workspace, folder and last-modified time, newest first')
+  assert.equal(status.state.pendingDeletions.some(row => row.id === child), false, 'subagent contexts are never listed as main sessions')
+  const locateOptions = { config: { ...ctx.config, provider: 'git' }, env: { ...process.env, DSH_HOME: ctx.home } }
+  const expectedVibeArchive = join(ctx.repo, ...index.sessions[vibeRoot].archivePath.split('/'))
+  const located = await locatePendingDeletionArchive(vibeRoot, locateOptions)
+  assert.equal(located.id, vibeRoot)
+  assert.equal(located.provider, 'git')
+  assert.equal(located.filePath, expectedVibeArchive, 'the pending main session resolves to its exact archive zip inside the configured backup repository')
+  assert.equal(located.directory, dirname(expectedVibeArchive))
+  assert.equal(existsSync(located.filePath), true)
+  await assert.rejects(locatePendingDeletionArchive(child, locateOptions), error => error.code === 'pending-deletion-not-found', 'subagent contexts are never revealable as main-session archives')
+  await assert.rejects(locatePendingDeletionArchive('session-never-backed-up', locateOptions), error => error.code === 'pending-deletion-not-found')
+  await rm(expectedVibeArchive, { force: true })
+  await assert.rejects(locatePendingDeletionArchive(vibeRoot, locateOptions), error => error.code === 'archive-missing', 'a missing or not-yet-downloaded archive is reported explicitly')
 })
 
 test('restore replaces an unchanged local session and reports a conflicted one', async () => {
