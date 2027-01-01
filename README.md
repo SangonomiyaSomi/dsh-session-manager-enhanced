@@ -135,24 +135,21 @@ npm pack
 dsh plugin --profile <profile> add .\dsh-session-manager-enhanced-<version>.tgz
 ```
 
-发布前请阅读 [docs/Development.md](docs/Development.md) 的验证流程；各版本变更摘要见该文件的版本记录，详细过程见功能开发记录；alpha 分支发布说明见 [docs/release-notes-v0.4.11.md](docs/release-notes-v0.4.11.md)。
+发布前请阅读 [docs/Development.md](docs/Development.md) 的验证流程；各版本变更摘要见该文件的版本记录，详细过程见功能开发记录；正式版发布说明见 [docs/release-notes-v0.4.11.md](docs/release-notes-v0.4.11.md)。
 
 ## 安装
 
-> `alpha` 分支的 `v0.4.11` 是面向 DSH `0.4.1-alpha.2` 的 GitHub 预发布版，仅通过 GitHub Pre-release 附件或本地验证包安装，不发布到 npm 或插件市场；正式稳定版请看 `main` 分支。
+- 在 DSH 中：打开「插件页」→ 点击「添加插件」→ 键入 `dsh-session-manager-enhanced` → 点击「安装」。
+- 在 PowerShell 通过 npm 安装：
 
-**通过 GitHub 预发布附件安装**
+```sh
+dsh plugin --profile <profile> add dsh-session-manager-enhanced
+```
+
+- 在 PowerShell 通过 GitHub Release 附件安装：
 
 ```sh
 dsh plugin --profile <profile> add https://github.com/SangonomiyaSomi/dsh-session-manager-enhanced/releases/download/v0.4.11/dsh-session-manager-enhanced-0.4.11.tgz
-```
-
-**从本地 tgz 安装**
-
-在 DSH 插件页选择本地 `dsh-session-manager-enhanced-0.4.11.tgz`，或执行：
-
-```sh
-dsh plugin --profile <profile> add <本地路径>\dsh-session-manager-enhanced-0.4.11.tgz
 ```
 
 安装或更新后重启 DSH。升级前建议备份 `.dsh/sessions`、`.dsh/storages` 与同步备份目录。

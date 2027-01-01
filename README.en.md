@@ -132,24 +132,21 @@ npm pack
 dsh plugin --profile <profile> add .\dsh-session-manager-enhanced-<version>.tgz
 ```
 
-Read the verification workflow in [docs/Development.en.md](docs/Development.en.md) before releasing. Version summaries and the detailed feature development log are both in that document; alpha-branch release notes are in [docs/release-notes-v0.4.11.md](docs/release-notes-v0.4.11.md).
+Read the verification workflow in [docs/Development.en.md](docs/Development.en.md) before releasing. Version summaries and the detailed feature development log are both in that document; stable release notes are in [docs/release-notes-v0.4.11.md](docs/release-notes-v0.4.11.md).
 
 ## Install
 
-> `v0.4.11` on the `alpha` branch is a GitHub prerelease for DSH `0.4.1-alpha.2`. Install it only from the GitHub Pre-release asset or the local verification package; it is not published to npm or the plugin marketplace. See `main` for the stable release.
+- In DSH: open Plugins → Add plugin → type `dsh-session-manager-enhanced` → Install.
+- In PowerShell via npm:
 
-**From a GitHub prerelease asset**
+```sh
+dsh plugin --profile <profile> add dsh-session-manager-enhanced
+```
+
+- In PowerShell via the GitHub Release asset:
 
 ```sh
 dsh plugin --profile <profile> add https://github.com/SangonomiyaSomi/dsh-session-manager-enhanced/releases/download/v0.4.11/dsh-session-manager-enhanced-0.4.11.tgz
-```
-
-**From a local tgz**
-
-Choose the local `dsh-session-manager-enhanced-0.4.11.tgz` from the DSH plugin page, or run:
-
-```sh
-dsh plugin --profile <profile> add <local-path>\dsh-session-manager-enhanced-0.4.11.tgz
 ```
 
 Restart DSH after installing or updating. Back up `.dsh/sessions`, `.dsh/storages` and your sync repository first.
