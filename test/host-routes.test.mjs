@@ -5,18 +5,23 @@ import { basename, dirname, join } from 'node:path'
 import { tmpdir } from 'node:os'
 import test from 'node:test'
 import { randomUUID } from 'node:crypto'
+import { EventEmitter } from 'node:events'
 import {
   __hostTestInternals,
   apply,
   decodeLog,
   encodeLog,
   encodeSegment,
+  launchReveal,
   projectKey,
+  revealBackupArchiveFile,
+  revealCommand,
+  revealSessionFile,
   sessionLogName,
 } from '../lib/host.js'
 import { writeArchive } from '../lib/archive.js'
 import { workspaceKey } from '../lib/preferences.js'
-import { preferencesFile, readPendingPreferences, readPreferences, readPreferencesMirror } from '../lib/sync.js'
+import { indexFile, preferencesFile, readPendingPreferences, readPreferences, readPreferencesMirror, stateFile } from '../lib/sync.js'
 
 const LOG_NAME = sessionLogName(4, 'zstd')
 
@@ -445,6 +450,127 @@ test('host move detaches the old workspace when its sessionIds getter is path-fi
   const again = await host.call('move', { ids: [sessionId], targetPath: canonicalB })
   assert.equal(again.json.results[0].ok, false)
   assert.equal(again.json.results[0].error.code, 'already-in-workspace')
+})
+
+test('host reveals only the real located session log with platform-native file manager commands', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'dsme-reveal-'))
+  const workspace = join(root, 'workspace')
+  await mkdir(workspace, { recursive: true })
+  const host = makeHost(root, [workspace])
+  t.after(async () => { await rm(root, { recursive: true, force: true }) })
+  const id = 'session-reveal'
+  const logPath = await writeSession(root, { id, version: 4, cwd: workspace, createdAt: 10, title: 'Reveal me' })
+
+  assert.deepEqual(revealCommand(logPath, 'win32'), { command: 'explorer.exe', args: ['/select,', logPath] })
+  assert.deepEqual(revealCommand(logPath, 'darwin'), { command: 'open', args: ['-R', logPath] })
+  assert.deepEqual(revealCommand(logPath, 'linux'), { command: 'xdg-open', args: [dirname(logPath)] })
+
+  const launched = []
+  const fakeSpawn = (command, args, options) => {
+    const child = new EventEmitter()
+    child.unrefCalls = 0
+    child.unref = () => { child.unrefCalls += 1 }
+    launched.push({ command, args, options, child })
+    setImmediate(() => child.emit('spawn'))
+    return child
+  }
+  const result = await revealSessionFile(host.ctx, { id, path: 'C:\\Windows\\System32\\calc.exe' }, { platform: 'win32', spawnImpl: fakeSpawn })
+  assert.equal(result.ok, true)
+  assert.equal(result.revealed, true)
+  assert.equal(result.file, basename(logPath))
+  assert.equal(result.directory, dirname(logPath))
+  assert.equal(launched.length, 1)
+  assert.equal(launched[0].command, 'explorer.exe')
+  assert.deepEqual(launched[0].args, ['/select,', logPath], 'request-supplied paths are ignored')
+  assert.equal(launched[0].options.detached, true)
+  assert.equal(launched[0].options.stdio, 'ignore')
+  assert.equal(launched[0].child.unrefCalls, 1)
+
+  await assert.rejects(
+    revealSessionFile(host.ctx, { id }, { platform: 'win32', spawnImpl: () => { throw new Error('no launcher') } }),
+    error => error.code === 'reveal-failed' && /no launcher/.test(error.message),
+  )
+  await assert.rejects(
+    launchReveal(logPath, { platform: 'win32', spawnImpl: (command, args, options) => {
+      const child = new EventEmitter()
+      child.unref = () => {}
+      setImmediate(() => child.emit('error', new Error('access denied')))
+      return child
+    } }),
+    error => error.code === 'reveal-failed' && /access denied/.test(error.message),
+  )
+  await assert.rejects(revealSessionFile(host.ctx, {}), error => error.code === 'session-id-required')
+  const missingId = await host.call('reveal', {})
+  assert.equal(missingId.status, 400)
+  assert.equal(missingId.json.error.code, 'session-id-required')
+  assert.equal(host.routes.has('/api/session-manager-enhanced/reveal'), true)
+  await assert.rejects(revealSessionFile(host.ctx, { id: 'session-unknown' }), error => error.code === 'session-not-found')
+  await rm(logPath)
+  await assert.rejects(revealSessionFile(host.ctx, { id }, { platform: 'win32', spawnImpl: fakeSpawn }), error => error.code === 'session-not-found')
+  assert.equal(launched.length, 1, 'no launcher is started for an invalid or missing log')
+})
+
+test('host reveals only the configured backup archive of a pending locally-deleted main session', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'dsme-sync-reveal-'))
+  t.after(async () => { await rm(root, { recursive: true, force: true }) })
+  const repo = join(root, 'backup')
+  const home = join(root, 'dsh-home')
+  await mkdir(home, { recursive: true })
+  const host = makeHost(root, [root])
+  const id = 'session-pending-main'
+  const child = 'session-pending-child'
+  const archiveRel = 'workspaces/ws-1/sessions/' + encodeSegment(id) + '.zip'
+  const archive = join(repo, ...archiveRel.split('/'))
+  await mkdir(dirname(archive), { recursive: true })
+  await writeFile(archive, 'zip bytes')
+  const index = {
+    schema: 1,
+    updatedAt: '2027-01-01T00:00:00.000Z',
+    sessions: {
+      [id]: { archivePath: archiveRel, title: '待确认主会话', subagent: false },
+      [child]: { archivePath: 'workspaces/ws-1/sessions/' + encodeSegment(child) + '.zip', title: '子智能体上下文', subagent: true },
+    },
+  }
+  await mkdir(dirname(indexFile(repo, 'git')), { recursive: true })
+  await writeFile(indexFile(repo, 'git'), JSON.stringify(index))
+  const env = { ...process.env, DSH_HOME: home }
+  const state = {
+    schema: 1,
+    sessions: {
+      [id]: { hash: 'a', remoteHash: 'a', archived: false, deleted: true, archivePath: archiveRel },
+      [child]: { hash: 'b', remoteHash: 'b', archived: false, deleted: true, archivePath: 'workspaces/ws-1/sessions/' + encodeSegment(child) + '.zip' },
+    },
+  }
+  await mkdir(dirname(stateFile(repo, env)), { recursive: true })
+  await writeFile(stateFile(repo, env), JSON.stringify(state))
+  const config = { provider: 'git', localDir: repo }
+  const launched = []
+  const fakeSpawn = (command, args, options) => {
+    const spawned = new EventEmitter()
+    spawned.unref = () => {}
+    launched.push({ command, args, options })
+    setImmediate(() => spawned.emit('spawn'))
+    return spawned
+  }
+  const options = { config, env, platform: 'win32', spawnImpl: fakeSpawn }
+  const result = await revealBackupArchiveFile({ id, path: 'C:\\Windows\\System32\\calc.exe' }, options)
+  assert.equal(result.ok, true)
+  assert.equal(result.revealed, true)
+  assert.equal(result.provider, 'git')
+  assert.equal(result.sessionId, id)
+  assert.equal(result.file, basename(archive))
+  assert.equal(result.directory, dirname(archive))
+  assert.equal(launched.length, 1)
+  assert.equal(launched[0].command, 'explorer.exe')
+  assert.deepEqual(launched[0].args, ['/select,', archive], 'the archive comes only from the configured backup index, never from the request path')
+  await assert.rejects(revealBackupArchiveFile({}, options), error => error.code === 'session-id-required')
+  await assert.rejects(revealBackupArchiveFile({ id: child }, options), error => error.code === 'pending-deletion-not-found', 'subagent contexts cannot be revealed as main-session archives')
+  await assert.rejects(revealBackupArchiveFile({ id: 'session-not-pending' }, options), error => error.code === 'pending-deletion-not-found')
+  assert.equal(launched.length, 1, 'rejected ids never start a file manager')
+  await rm(archive, { force: true })
+  await assert.rejects(revealBackupArchiveFile({ id }, options), error => error.code === 'archive-missing')
+  await assert.rejects(revealBackupArchiveFile({ id: child }, { ...options, config: null }), error => error.code === 'sync-not-configured')
+  assert.equal(host.routes.has('/api/session-manager-enhanced/sync/reveal'), true, 'the sync archive reveal route is registered separately from session-log reveal')
 })
 
 function conversationEvents(startAt, count, label = '') {

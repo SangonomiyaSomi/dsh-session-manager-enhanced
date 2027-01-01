@@ -684,6 +684,7 @@ test('OneDrive: local deletions follow keep/delete modes and can be restored', a
   assert.equal(removed.counts.removed, 1)
   assert.equal(existsSync(archivedPath), false)
   assert.deepEqual(Object.keys((await readIndex(repo, 'onedrive')).sessions), [])
+  assert.equal((await readState(repo, A.env)).sessions['session-keep'], undefined, 'OneDrive delete mode clears the tombstone after removing archive and index entry')
   assert.ok(dir.endsWith(encodeSegment('session-keep')))
 })
 

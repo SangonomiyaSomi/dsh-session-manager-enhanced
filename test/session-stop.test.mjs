@@ -112,6 +112,23 @@ function makeRuntime(options = {}) {
   }
 }
 
+test('refuseRunning rejects a running session before cancelling, detaching or probing its writer', async () => {
+  const runtime = makeRuntime({ autoIdle: false })
+  await assert.rejects(
+    stopLiveSession(runtime.ctx, runtime.id, { refuseRunning: true }),
+    error => error && error.code === 'session-running',
+  )
+  assert.deepEqual(runtime.calls.cancel, [], 'running work is never cancelled by an implicit deletion release')
+  assert.deepEqual(runtime.calls.parallel, [])
+  assert.equal(runtime.calls.scopeDispose, 0)
+  assert.equal(runtime.calls.agentDetach, 0)
+  assert.equal(runtime.calls.sessionDetach, 0)
+  assert.equal(runtime.calls.probes, 0)
+  assert.equal(runtime.state.registered, true)
+  assert.equal(runtime.state.sessionRegistered, true)
+  assert.equal(runtime.state.activeWriter, true)
+})
+
 test('stop asks providers and agent to stop, waits for idle, then releases the exact live holder and write ownership', async () => {
   const runtime = makeRuntime({ autoIdle: false })
   let settled = false
