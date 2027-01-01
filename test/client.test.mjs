@@ -647,7 +647,10 @@ moveConfirm.props.onClick();
 await new Promise((resolve) => setImmediate(resolve));
 assert.equal(fetchCalls[0].url, '/api/session-manager-enhanced/move');
 assert.deepEqual(fetchCalls[0].body, { ids: [selParent], targetPath: 'D:\\Shared', targetWorkspaceId: 'ws-shared-a' }, 'the dialog submits the workspace id together with its selected directory');
-assert.ok(fetchCalls.some((call) => call.url.endsWith('/list')), 'a successful move refreshes the list');
+assert.equal(reloadCalls, 1, 'a successful move reloads the renderer through the same window.location.reload protocol as Undo');
+assert.equal(fetchCalls.filter((call) => call.url.endsWith('/list')).length, 0, 'a successful move reloads instead of reusing stale in-page workspace state');
+assert.equal(store.state.busy, null, 'busy clears after the renderer reload call returns');
+assert.deepEqual(Array.from(store.state.selection), [], 'selection clears after a successful move');
 
 store.state = { ...selectState, workspaces: moveWorkspaces };
 fetchCalls.length = 0;
@@ -657,6 +660,8 @@ moveResponse = {
 };
 await hooks.moveSessions([selParent], 'D:\\Custom', undefined);
 assert.deepEqual(fetchCalls[0].body, { ids: [selParent], targetPath: 'D:\\Custom' }, 'a custom path does not send a workspace id');
+assert.equal(reloadCalls, 2, 'moving to a custom directory also reloads the renderer on success');
+assert.equal(fetchCalls.filter((call) => call.url.endsWith('/list')).length, 0, 'custom-path success relies on reload, not an in-page list refresh');
 
 store.state = { ...selectState, workspaces: moveWorkspaces };
 fetchCalls.length = 0;
@@ -667,6 +672,35 @@ moveResponse = {
 await hooks.moveSessions([selParent], 'D:\\Shared', 'ws-shared-a');
 assert.match(store.state.toast.message, /连同 3 个子智能体上下文/, 'the move toast reports relocated dependent contexts, including repair-only moves');
 assert.match(store.state.toast.message, /已移动 1 个会话/, 'the root result is still summarized');
+assert.equal(reloadCalls, 3, 'repair-only success is also a successful move and reloads the renderer');
+assert.equal(fetchCalls.filter((call) => call.url.endsWith('/list')).length, 0);
+
+store.state = { ...selectState, workspaces: moveWorkspaces };
+fetchCalls.length = 0;
+moveResponse = {
+  status: 200,
+  payload: { ok: true, results: [{ id: selParent, ok: false, error: { code: 'session-running', message: 'still running' } }] },
+};
+await hooks.moveSessions([selParent], 'D:\\Shared', 'ws-shared-a');
+assert.equal(reloadCalls, 3, 'a move where no session succeeded does not reload the renderer');
+assert.equal(fetchCalls.filter((call) => call.url.endsWith('/list')).length, 1, 'failed moves keep the ordinary forced list refresh');
+assert.match(store.state.toast.message, /无法移动.*still running/);
+assert.equal(store.state.busy, null);
+
+store.state = { ...selectState, workspaces: moveWorkspaces };
+fetchCalls.length = 0;
+moveResponse = {
+  status: 200,
+  payload: { ok: true, results: [{ id: selParent, ok: true, value: { sessionId: selParent, moved: true, to: 'D:\\Shared', workspaceId: 'ws-shared-a' } }] },
+};
+reloadError = new Error('reload blocked');
+await hooks.moveSessions([selParent], 'D:\\Shared', 'ws-shared-a');
+assert.equal(reloadCalls, 4, 'the successful move attempted the same reload call that threw');
+assert.equal(fetchCalls[0].url, '/api/session-manager-enhanced/move');
+assert.equal(fetchCalls[fetchCalls.length - 1].url, '/api/session-manager-enhanced/list', 'if the renderer reload throws after a move, the forced list refresh still runs');
+assert.match(store.state.toast.message, /移动成功，但自动刷新页面失败/, 'fallback tells the user a successful move could not auto-refresh and to refresh manually');
+assert.equal(store.state.busy, null, 'busy clears even after reload fallback');
+reloadError = null;
 
 // ---------------------------------------------------------------------------
 // Merge dialog: the destination is selected by workspace id, never collapsed
@@ -917,6 +951,7 @@ assert.deepEqual(Array.from(sessionMenu.resolve({ sessionId: selParent }), (acti
 windowStub.__DSH_BOOT__ = modernBoot;
 assert.deepEqual(Array.from(sessionMenu.resolve({ sessionId: selParent }), (action) => action.id), ['dsme.merge', 'dsme.move', 'dsme.backup', 'dsme.undo'], 'restoring 0.4.1-alpha.2 selects the native-integrated menu again');
 
+reloadCalls = 0;
 fetchCalls.length = 0;
 undoResponse = {
   status: 200,

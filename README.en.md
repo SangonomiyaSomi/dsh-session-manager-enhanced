@@ -40,6 +40,7 @@ An enhanced session-management plugin for DeepSeek Harness (DSH): brings session
 - Moving within the same workspace to another directory is allowed; only a session already belonging to the target workspace at the same location is treated as a duplicate move.
 - Moving a regular root session cascades through its full tree of subagent and side contexts: their buckets and header `cwd` are updated, parent attribution is kept, and only the root is accounted in workspace membership.
 - Stranded contexts left by older versions can be repaired by moving an already-located root session again to its current workspace and directory. Search, indexes and storage caches follow DSH's session layout.
+- After a successful move the renderer reloads through the same `window.location.reload()` protocol as Undo: the DSH host and sessions are not restarted, while the sidebar workspaces and session list remount so no manual refresh is needed. If the reload call throws, it falls back to a forced list refresh and asks the user to refresh manually. When no session was moved successfully, only the list refreshes and no reload is attempted.
 
 ### Archive, delete and release holds
 
