@@ -27,6 +27,7 @@ let reloadCalls = 0;
 let reloadError = null;
 const windowStub = {
   __ModuleLoader__: { load(value) { definition = value; } },
+  __DSH_BOOT__: { release: { version: '0.4.1-alpha.2' } },
   localStorage: {
     length: 0,
     key() { return null; },
@@ -53,6 +54,7 @@ const queuedLists = [];
 let stopResponse = { status: 200, payload: { ok: true, results: [] } };
 let deleteResponse = { status: 200, payload: { ok: true, results: [] } };
 let moveResponse = { status: 200, payload: { ok: true, results: [] } };
+let mergeResponse = { status: 200, payload: { ok: true, session: { id: 'session-merged', title: 'Merged', preset: 'standard', eventCount: 3 }, deleted: [], warnings: [] } };
 let previewResponse = { status: 200, payload: { ok: true, session: {}, preview: { readOnly: true, items: [], stats: {} } } };
 let undoResponse = { status: 200, payload: { ok: true, plan: { keptEvents: 7, target: { turn: 0 } }, session: {} } };
 let revealResponse = { status: 200, payload: { ok: true, revealed: true, directory: 'C:\\logs\\session-a' } };
@@ -71,6 +73,9 @@ sandbox.fetch = async function (url, init) {
   } else if (String(url).endsWith('/move')) {
     status = moveResponse.status;
     payload = moveResponse.payload;
+  } else if (String(url).endsWith('/merge')) {
+    status = mergeResponse.status;
+    payload = mergeResponse.payload;
   } else if (String(url).endsWith('/preview')) {
     status = previewResponse.status;
     payload = previewResponse.payload;
@@ -96,7 +101,7 @@ sandbox.fetch = async function (url, init) {
 // bundle's public shape. The injected statement only reads factory bindings.
 const testableSource = source.replace(
   '    function visibleSessions(state) {',
-  '    window.__dsmeTestHooks = { visibleSessions: visibleSessions, sessionMatchesFilters: sessionMatchesFilters, initialState: initialState, store: store, sessionSelectionModel: sessionSelectionModel, selectAllIds: selectAllIds, dependentContextIds: dependentContextIds, canStopSession: canStopSession, canUndoSession: canUndoSession, refresh: refresh, stopSessions: stopSessions, deleteSessions: deleteSessions, runUndo: runUndo, revealSessionFile: revealSessionFile, revealBackupArchive: revealBackupArchive, StopDialog: StopDialog, PreviewDialog: PreviewDialog, UndoDialog: UndoDialog, SyncTab: SyncTab, formatTimestamp: formatTimestamp, workspaceDirectoryPaths: workspaceDirectoryPaths, MoveDialog: MoveDialog, moveSessions: moveSessions, normalizeUiLocale: normalizeUiLocale, syncLocale: syncLocale, currentUiLocale: function () { return appLocale; }, L: L };\n    function visibleSessions(state) {',
+  '    window.__dsmeTestHooks = { visibleSessions: visibleSessions, sessionMatchesFilters: sessionMatchesFilters, initialState: initialState, store: store, sessionSelectionModel: sessionSelectionModel, selectAllIds: selectAllIds, dependentContextIds: dependentContextIds, canStopSession: canStopSession, canUndoSession: canUndoSession, dshUsesNativeDeleteMenu: dshUsesNativeDeleteMenu, refresh: refresh, stopSessions: stopSessions, deleteSessions: deleteSessions, runUndo: runUndo, revealSessionFile: revealSessionFile, revealBackupArchive: revealBackupArchive, StopDialog: StopDialog, PreviewDialog: PreviewDialog, UndoDialog: UndoDialog, SyncTab: SyncTab, formatTimestamp: formatTimestamp, workspaceDirectoryPaths: workspaceDirectoryPaths, preferredMergeWorkspace: preferredMergeWorkspace, mergeDestinationPayload: mergeDestinationPayload, MergeDialog: MergeDialog, mergeSessions: mergeSessions, MoveDialog: MoveDialog, moveSessions: moveSessions, normalizeUiLocale: normalizeUiLocale, syncLocale: syncLocale, currentUiLocale: function () { return appLocale; }, L: L };\n    function visibleSessions(state) {',
 );
 assert.notEqual(testableSource, source, 'pure session-view hooks located');
 vm.runInNewContext(testableSource, sandbox, { filename: 'lib/client.js' });
@@ -208,9 +213,15 @@ const workspaceMenu = menus.find((menu) => menu.target === 'workspace');
 assert.ok(sessionMenu && workspaceMenu, 'both context menus registered');
 
 const sessionActions = sessionMenu.resolve({ sessionId: 'abc', displayTitle: 'Demo' });
-assert.equal(Array.from(sessionActions, (action) => action.id).join(','), 'dsme.merge,dsme.move,dsme.backup,dsme.undo,dsme.stop,dsme.delete');
+assert.equal(Array.from(sessionActions, (action) => action.id).join(','), 'dsme.merge,dsme.move,dsme.backup,dsme.undo');
 for (const action of Array.from(sessionActions)) assert.equal(typeof action.run, 'function');
-assert.deepEqual(Array.from(sessionActions, (action) => action.icon && action.icon.key), ['dsme.merge', 'dsme.move', 'dsme.backup', 'dsme.undo', 'dsme.release', 'dsme.delete'], 'ordinary idle menu actions all carry icons');
+assert.deepEqual(Array.from(sessionActions, (action) => action.icon && action.icon.key), ['dsme.merge', 'dsme.move', 'dsme.backup', 'dsme.undo'], 'ordinary idle menu actions all carry icons');
+assert.ok(!Array.from(sessionActions).some((action) => action.id === 'dsme.delete' || action.id === 'dsme.stop'), 'DSH alpha.2+ owns Delete and idle/held Release, so the plugin contributes neither');
+const idleUndo = sessionActions.find((action) => action.id === 'dsme.undo');
+assert.equal(idleUndo.afterContent, true, 'plugin undo joins the host tail group');
+assert.equal(idleUndo.order, 800, 'plugin undo sorts after native Delete order 700');
+assert.equal(idleUndo.danger, true);
+assert.equal(idleUndo.separatorBefore, undefined, 'native after-content grouping supplies the separator without an extra blank gap');
 assert.ok(styleElements[0].textContent.includes('.dsme-merge-order'), 'stylesheet carries merge dialog rules');
 
 // The bulk "合并到" control sits immediately before "移动" in the action bar.
@@ -234,6 +245,15 @@ assert.equal(workspaceMenu.resolve({}).length, 0);
 // sessions; the explicit toolbar switch reveals them with their owners.
 const hooks = windowStub.__dsmeTestHooks;
 assert.ok(hooks, 'session-view hooks available');
+const menuVersionGate = hooks.dshUsesNativeDeleteMenu;
+assert.equal(typeof menuVersionGate, 'function', 'DSH menu capability is version-gated on the client');
+for (const version of ['0.4.1-alpha.2', '0.4.1-alpha.10', '0.4.1-beta.1', '0.4.1', '0.4.2-alpha.1', 'v0.4.1-alpha.2', '0.4.1-alpha.2+build']) {
+  assert.equal(menuVersionGate(version), true, version + ' uses the native-Delete menu layout');
+}
+for (const version of ['0.4.1-alpha.1', '0.4.0-rc.2', '0.4.0', '0.3.0-rc.5', '0.2.3-alpha.4', '', 'unknown']) {
+  assert.equal(menuVersionGate(version), false, version + ' keeps the legacy complete plugin menu');
+}
+assert.equal(menuVersionGate(), true, 'the live test window advertises 0.4.1-alpha.2 through __DSH_BOOT__.release.version');
 const { visibleSessions, sessionMatchesFilters, initialState } = hooks;
 assert.equal(initialState.showSubagentSessions, false, 'subagent contexts are hidden by default');
 const visibleIds = (state) => Array.from(visibleSessions(state), (session) => session.id);
@@ -375,38 +395,32 @@ assert.ok(source.includes('deletableRoots.slice()'), 'delete dialog receives onl
 assert.ok(source.includes('dependentContextIds(props.ids, state.sessions || [])'), 'delete dialog previews cascaded subagent contexts');
 assert.ok(source.includes('子智能体上下文将随所选父会话一并永久删除'), 'delete dialog explicitly warns about the cascade');
 
-// Context menu: an orphan gets an enabled delete action; a child whose parent
-// still exists keeps an explanatory disabled entry; ordinary roots keep all
-// existing actions.
+// Context menu: subagent entries keep export (and read-only preview when archived).
+// Deletion and release stay in the manager UI; the native alpha.2 menu owns
+// Delete, so the plugin must not contribute a second delete button.
 store.state = { ...selectState };
 const orphanMenu = Array.from(sessionMenu.resolve({ sessionId: selOrphanChild }));
-assert.deepEqual(orphanMenu.map((action) => action.id), ['dsme.backup', 'dsme.delete']);
-assert.deepEqual(orphanMenu.map((action) => action.icon && action.icon.key), ['dsme.backup', 'dsme.delete'], 'subagent menu keeps the same icon vocabulary');
-const orphanDelete = orphanMenu.find((action) => action.id === 'dsme.delete');
-assert.equal(orphanDelete.disabled, false, 'orphan subagent context is manually deletable from its context menu');
-assert.equal(orphanDelete.danger, true);
-orphanDelete.run();
-assert.equal(store.state.dialog.kind, 'delete');
-assert.deepEqual(Array.from(store.state.dialog.ids), [selOrphanChild]);
+assert.deepEqual(orphanMenu.map((action) => action.id), ['dsme.backup']);
+assert.deepEqual(orphanMenu.map((action) => action.icon && action.icon.key), ['dsme.backup'], 'orphan subagent context keeps export only in the native menu; deletion remains in the manager');
 store.state = { ...selectState };
 const liveChildMenu = Array.from(sessionMenu.resolve({ sessionId: selLiveChild }));
-assert.deepEqual(liveChildMenu.map((action) => action.id), ['dsme.backup', 'dsme.delete']);
-assert.deepEqual(liveChildMenu.map((action) => action.icon && action.icon.key), ['dsme.backup', 'dsme.delete']);
-assert.equal(liveChildMenu.find((action) => action.id === 'dsme.delete').disabled, true, 'a child whose parent still exists is not deleted alone');
-assert.match(liveChildMenu.find((action) => action.id === 'dsme.delete').label, /父会话/);
+assert.deepEqual(liveChildMenu.map((action) => action.id), ['dsme.backup']);
+assert.deepEqual(liveChildMenu.map((action) => action.icon && action.icon.key), ['dsme.backup']);
+assert.ok(!liveChildMenu.some((action) => action.id === 'dsme.delete' || action.id === 'dsme.stop'), 'subagent menus expose no plugin delete/release entry');
 const parentMenu = Array.from(sessionMenu.resolve({ sessionId: selParent }));
-assert.deepEqual(parentMenu.map((action) => action.id), ['dsme.merge', 'dsme.move', 'dsme.backup', 'dsme.undo', 'dsme.stop', 'dsme.delete']);
-assert.deepEqual(parentMenu.map((action) => action.icon && action.icon.key), ['dsme.merge', 'dsme.move', 'dsme.backup', 'dsme.undo', 'dsme.release', 'dsme.delete']);
-assert.equal(parentMenu.find((action) => action.id === 'dsme.delete').disabled, false);
+assert.deepEqual(parentMenu.map((action) => action.id), ['dsme.merge', 'dsme.move', 'dsme.backup', 'dsme.undo']);
+assert.deepEqual(parentMenu.map((action) => action.icon && action.icon.key), ['dsme.merge', 'dsme.move', 'dsme.backup', 'dsme.undo']);
+assert.ok(!parentMenu.some((action) => action.id === 'dsme.delete' || action.id === 'dsme.stop'), 'ordinary idle menu no longer duplicates native Delete or shows a disabled release placeholder');
 const runningChildMenu = Array.from(sessionMenu.resolve({ sessionId: selRunningChild }));
-assert.equal(runningChildMenu.find((action) => action.id === 'dsme.delete').disabled, true, 'running child is never deletable');
+assert.ok(!runningChildMenu.some((action) => action.id === 'dsme.delete'), 'running child gets no plugin delete item either');
 
 // ---------------------------------------------------------------------------
 // v0.4.6: stop running sessions and release non-running but live (held)
-// sessions. Ordinary sessions get either the row "Stop"/"Release" action or
-// the context-menu recovery entry; subagent/side contexts never do. Both open
-// a second-confirmation dialog that stays disabled until the explicit
-// acknowledgement checkbox is ticked.
+// sessions. Ordinary sessions get the row "Stop"/"Release" action; running
+// sessions also keep the plugin context-menu Stop entry. The plugin no longer
+// contributes context-menu Release/Delete because DSH 0.4.1-alpha.2+ supplies
+// native Delete. Every destructive action opens the second-confirmation
+// dialog that stays disabled until the explicit acknowledgement is ticked.
 // ---------------------------------------------------------------------------
 const { canStopSession, stopSessions, deleteSessions, StopDialog } = hooks;
 assert.equal(canStopSession(selectionFixtures.find((session) => session.id === selRunningRoot)), true, 'ordinary running session can be stopped');
@@ -420,29 +434,30 @@ assert.equal(canStopSession(null), false);
 
 store.state = { ...heldState };
 const heldMenu = Array.from(sessionMenu.resolve({ sessionId: selHeldRoot }));
-assert.deepEqual(heldMenu.map((action) => action.id), ['dsme.merge', 'dsme.move', 'dsme.backup', 'dsme.undo', 'dsme.stop', 'dsme.delete'], 'held row keeps normal actions first and all red actions together');
-assert.deepEqual(heldMenu.map((action) => action.icon && action.icon.key), ['dsme.merge', 'dsme.move', 'dsme.backup', 'dsme.undo', 'dsme.release', 'dsme.delete'], 'held release uses the open-padlock glyph');
-const heldAction = heldMenu.find((action) => action.id === 'dsme.stop');
-assert.equal(heldAction.danger, true);
-assert.match(heldAction.label, /释放被占用的会话/, 'held row menu uses release wording');
-heldAction.run();
-assert.equal(store.state.dialog.kind, 'stop');
-assert.deepEqual(Array.from(store.state.dialog.ids), [selHeldRoot]);
+assert.deepEqual(heldMenu.map((action) => action.id), ['dsme.merge', 'dsme.move', 'dsme.backup', 'dsme.undo'], 'held row keeps plugin normal actions and undo only; native Delete and manager Release replace the old context entries');
+assert.deepEqual(heldMenu.map((action) => action.icon && action.icon.key), ['dsme.merge', 'dsme.move', 'dsme.backup', 'dsme.undo']);
+assert.ok(!heldMenu.some((action) => action.id === 'dsme.stop' || action.id === 'dsme.delete'), 'held ordinary sessions expose neither plugin Release nor plugin Delete in the native menu');
+const heldMenuUndo = heldMenu.find((action) => action.id === 'dsme.undo');
+assert.equal(heldMenuUndo.danger, true);
+assert.equal(heldMenuUndo.afterContent, true);
+assert.equal(heldMenuUndo.order, 800);
+assert.match(heldMenuUndo.label, /解除占用并撤回/, 'held undo keeps its combined release-and-undo label');
+heldMenuUndo.run();
+assert.equal(store.state.dialog.kind, 'undo');
+assert.equal(store.state.dialog.id, selHeldRoot);
 
 store.state = { ...selectState };
 const runningRootMenu = Array.from(sessionMenu.resolve({ sessionId: selRunningRoot }));
-assert.deepEqual(runningRootMenu.map((action) => action.id), ['dsme.merge', 'dsme.move', 'dsme.backup', 'dsme.undo', 'dsme.stop', 'dsme.delete'], 'running ordinary row keeps one stable menu order');
-assert.deepEqual(runningRootMenu.map((action) => action.icon && action.icon.key), ['dsme.merge', 'dsme.move', 'dsme.backup', 'dsme.undo', 'dsme.stop', 'dsme.delete'], 'running stop uses the stop-square glyph');
+assert.deepEqual(runningRootMenu.map((action) => action.id), ['dsme.merge', 'dsme.move', 'dsme.backup', 'dsme.undo', 'dsme.stop'], 'running ordinary row keeps plugin normal group, disabled undo and the plugin-only stop action');
+assert.deepEqual(runningRootMenu.map((action) => action.icon && action.icon.key), ['dsme.merge', 'dsme.move', 'dsme.backup', 'dsme.undo', 'dsme.stop'], 'running stop uses the stop-square glyph');
 const stopAction = runningRootMenu.find((action) => action.id === 'dsme.stop');
 assert.equal(stopAction.danger, true);
+assert.equal(stopAction.afterContent, true, 'running stop joins the native tail group');
+assert.equal(stopAction.order, 900, 'running stop sorts after undo in that tail group');
 assert.equal(typeof stopAction.run, 'function');
 assert.match(stopAction.label, /停止运行中的会话/, 'running row menu uses stop wording');
+assert.ok(!runningRootMenu.some((action) => action.id === 'dsme.delete'), 'running ordinary row has no plugin delete duplicate');
 assert.equal(runningChildMenu.some((action) => action.id === 'dsme.stop'), false, 'running subagent menu has no independent stop action');
-const idleStopAction = parentMenu.find((action) => action.id === 'dsme.stop');
-assert.ok(idleStopAction, 'idle ordinary menu still offers a recovery release entry, even without a live marker');
-assert.equal(idleStopAction.danger, true);
-assert.equal(idleStopAction.disabled, true, 'idle unheld session renders the release entry greyed out');
-assert.match(idleStopAction.label, /释放会话占用/);
 stopAction.run();
 assert.equal(store.state.dialog.kind, 'stop');
 assert.deepEqual(Array.from(store.state.dialog.ids), [selRunningRoot]);
@@ -632,7 +647,10 @@ moveConfirm.props.onClick();
 await new Promise((resolve) => setImmediate(resolve));
 assert.equal(fetchCalls[0].url, '/api/session-manager-enhanced/move');
 assert.deepEqual(fetchCalls[0].body, { ids: [selParent], targetPath: 'D:\\Shared', targetWorkspaceId: 'ws-shared-a' }, 'the dialog submits the workspace id together with its selected directory');
-assert.ok(fetchCalls.some((call) => call.url.endsWith('/list')), 'a successful move refreshes the list');
+assert.equal(reloadCalls, 1, 'a successful move reloads the renderer through the same window.location.reload protocol as Undo');
+assert.equal(fetchCalls.filter((call) => call.url.endsWith('/list')).length, 0, 'a successful move reloads instead of reusing stale in-page workspace state');
+assert.equal(store.state.busy, null, 'busy clears after the renderer reload call returns');
+assert.deepEqual(Array.from(store.state.selection), [], 'selection clears after a successful move');
 
 store.state = { ...selectState, workspaces: moveWorkspaces };
 fetchCalls.length = 0;
@@ -642,6 +660,8 @@ moveResponse = {
 };
 await hooks.moveSessions([selParent], 'D:\\Custom', undefined);
 assert.deepEqual(fetchCalls[0].body, { ids: [selParent], targetPath: 'D:\\Custom' }, 'a custom path does not send a workspace id');
+assert.equal(reloadCalls, 2, 'moving to a custom directory also reloads the renderer on success');
+assert.equal(fetchCalls.filter((call) => call.url.endsWith('/list')).length, 0, 'custom-path success relies on reload, not an in-page list refresh');
 
 store.state = { ...selectState, workspaces: moveWorkspaces };
 fetchCalls.length = 0;
@@ -652,6 +672,97 @@ moveResponse = {
 await hooks.moveSessions([selParent], 'D:\\Shared', 'ws-shared-a');
 assert.match(store.state.toast.message, /连同 3 个子智能体上下文/, 'the move toast reports relocated dependent contexts, including repair-only moves');
 assert.match(store.state.toast.message, /已移动 1 个会话/, 'the root result is still summarized');
+assert.equal(reloadCalls, 3, 'repair-only success is also a successful move and reloads the renderer');
+assert.equal(fetchCalls.filter((call) => call.url.endsWith('/list')).length, 0);
+
+store.state = { ...selectState, workspaces: moveWorkspaces };
+fetchCalls.length = 0;
+moveResponse = {
+  status: 200,
+  payload: { ok: true, results: [{ id: selParent, ok: false, error: { code: 'session-running', message: 'still running' } }] },
+};
+await hooks.moveSessions([selParent], 'D:\\Shared', 'ws-shared-a');
+assert.equal(reloadCalls, 3, 'a move where no session succeeded does not reload the renderer');
+assert.equal(fetchCalls.filter((call) => call.url.endsWith('/list')).length, 1, 'failed moves keep the ordinary forced list refresh');
+assert.match(store.state.toast.message, /无法移动.*still running/);
+assert.equal(store.state.busy, null);
+
+store.state = { ...selectState, workspaces: moveWorkspaces };
+fetchCalls.length = 0;
+moveResponse = {
+  status: 200,
+  payload: { ok: true, results: [{ id: selParent, ok: true, value: { sessionId: selParent, moved: true, to: 'D:\\Shared', workspaceId: 'ws-shared-a' } }] },
+};
+reloadError = new Error('reload blocked');
+await hooks.moveSessions([selParent], 'D:\\Shared', 'ws-shared-a');
+assert.equal(reloadCalls, 4, 'the successful move attempted the same reload call that threw');
+assert.equal(fetchCalls[0].url, '/api/session-manager-enhanced/move');
+assert.equal(fetchCalls[fetchCalls.length - 1].url, '/api/session-manager-enhanced/list', 'if the renderer reload throws after a move, the forced list refresh still runs');
+assert.match(store.state.toast.message, /移动成功，但自动刷新页面失败/, 'fallback tells the user a successful move could not auto-refresh and to refresh manually');
+assert.equal(store.state.busy, null, 'busy clears even after reload fallback');
+reloadError = null;
+
+// ---------------------------------------------------------------------------
+// Merge dialog: the destination is selected by workspace id, never collapsed
+// by its main directory. Multiple workspaces sharing one directory stay
+// separate choices, and a multi-directory workspace can choose its directory.
+// ---------------------------------------------------------------------------
+const mergeWorkspaces = [
+  { id: 'ws-shared-a', title: 'Default', path: 'D:\\Shared', directories: ['D:\\Shared', 'D:\\Added'] },
+  { id: 'ws-shared-b', title: 'Education', path: 'D:\\Shared' },
+  { id: 'ws-lib-a', title: 'DeepSeek Harness', path: 'D:\\Github Library' },
+  { id: 'ws-lib-b', title: 'Vibe Coding', path: 'D:\\Github Library' },
+];
+const preferredShared = hooks.preferredMergeWorkspace(mergeWorkspaces, { workspaceId: 'ws-shared-b', cwd: 'D:\\Shared' });
+assert.equal(preferredShared.workspaceId, 'ws-shared-b', 'target workspace id wins over another workspace sharing the same directory');
+assert.equal(preferredShared.directory, 'D:\\Shared');
+const preferredLibrary = hooks.preferredMergeWorkspace(mergeWorkspaces, { workspaceId: 'ws-lib-b', cwd: 'D:\\Github Library' });
+assert.equal(preferredLibrary.workspaceId, 'ws-lib-b', 'the second workspace sharing a library directory is not replaced by the first');
+assert.equal(preferredLibrary.directory, 'D:\\Github Library');
+const preferredAdded = hooks.preferredMergeWorkspace(mergeWorkspaces, { workspaceId: 'ws-shared-a', cwd: 'D:\\Added' });
+assert.equal(preferredAdded.workspaceId, 'ws-shared-a');
+assert.equal(preferredAdded.directory, 'D:\\Added', 'the target session directory is kept when it is an added directory of its workspace');
+const preferredLegacyCwd = hooks.preferredMergeWorkspace(mergeWorkspaces, { cwd: 'D:\\Github Library' });
+assert.equal(preferredLegacyCwd.workspaceId, 'ws-lib-a', 'a legacy session without workspace id falls back to its directory');
+const preferredFallback = hooks.preferredMergeWorkspace(mergeWorkspaces, { workspaceId: 'ws-missing', cwd: 'D:\\Elsewhere' });
+assert.equal(preferredFallback.workspaceId, 'ws-shared-a', 'an unknown id falls back to the first registered workspace');
+assert.equal(preferredFallback.directory, 'D:\\Shared');
+assert.deepEqual({ ...hooks.preferredMergeWorkspace([], { workspaceId: 'ws-shared-b', cwd: 'D:\\Shared' }) }, { workspace: null, workspaceId: '', directory: '' });
+
+store.state = { ...selectState, workspaces: mergeWorkspaces };
+const mergeDialog = hooks.MergeDialog({ ids: [selParent] });
+const mergeSelects = findNodes(mergeDialog.children, (node) => node.type === 'select');
+const mergeWorkspaceSelect = mergeSelects.find((node) => node.props && node.props['aria-label'] === '合并后会话的工作区');
+assert.ok(mergeWorkspaceSelect, 'merge dialog renders the destination workspace chooser');
+const mergeWorkspaceOptions = findNodes(mergeWorkspaceSelect.children, (node) => node.type === 'option');
+assert.deepEqual(mergeWorkspaceOptions.map((option) => option.props.value), ['ws-shared-a', 'ws-shared-b', 'ws-lib-a', 'ws-lib-b'], 'every workspace is keyed by id, including both pairs sharing main directories');
+assert.deepEqual(mergeWorkspaceOptions.map((option) => option.props.key), ['ws-shared-a', 'ws-shared-b', 'ws-lib-a', 'ws-lib-b'], 'React option keys are workspace ids, never duplicated paths');
+assert.match(collectText(mergeWorkspaceOptions[0]), /Default — D:\\Shared（2 个目录）/, 'multi-directory workspace label reports its directory count');
+assert.match(collectText(mergeWorkspaceOptions[1]), /Education — D:\\Shared/, 'the second workspace at the same path remains visible');
+assert.match(collectText(mergeWorkspaceOptions[2]), /DeepSeek Harness — D:\\Github Library/);
+assert.match(collectText(mergeWorkspaceOptions[3]), /Vibe Coding — D:\\Github Library/, 'a second workspace sharing the library directory is not deduplicated');
+assert.equal(mergeWorkspaceOptions.some((option) => option.props.value === 'D:\\Shared'), false, 'workspace select values are ids, not paths');
+const mergeDialogText = collectText(mergeDialog.children);
+assert.match(mergeDialogText, /按工作区身份精确写入/, 'the dialog tells users the workspace identity is authoritative');
+assert.match(mergeDialogText, /共享同一主目录时会分别列出/, 'the dialog explains shared-directory workspaces are listed separately');
+assert.deepEqual({ ...hooks.mergeDestinationPayload(false, mergeWorkspaces[1], 'D:\\Shared') }, { targetPath: 'D:\\Shared', targetWorkspaceId: 'ws-shared-b' }, 'a registered selection submits its workspace id with its member directory');
+assert.deepEqual({ ...hooks.mergeDestinationPayload(true, mergeWorkspaces[1], 'D:\\Custom') }, { targetPath: 'D:\\Custom' }, 'a custom path does not submit a workspace id');
+assert.deepEqual({ ...hooks.mergeDestinationPayload(false, null, 'D:\\Custom') }, { targetPath: 'D:\\Custom' }, 'no selected workspace sends only the directory');
+assert.ok(source.includes("const preferredDirectory = targetCwd && dirs.some(function (dir) { return comparableFsPath(dir) === comparableFsPath(targetCwd); })"), 'choosing a workspace keeps the target directory only when it belongs to that workspace');
+assert.ok(source.includes("selectedWorkspace && selectedDirectories.length > 1 && !custom"), 'the merge dialog exposes a member-directory chooser for multi-directory workspaces');
+assert.ok(!source.includes("item.path === workspace.path"), 'the old path-only deduplication of workspace choices is gone');
+
+store.state = { ...selectState, workspaces: mergeWorkspaces };
+fetchCalls.length = 0;
+mergeResponse = { status: 200, payload: { ok: true, session: { id: 'session-merged-shared', title: '共享目录合并', preset: 'standard', eventCount: 3, workspaceId: 'ws-shared-b' }, deleted: [], warnings: [] } };
+const mergeAck = await hooks.mergeSessions({
+  sourceIds: [selParent], targetId: selExtra, order: [selParent, selExtra], preset: 'standard', keepOriginals: true,
+  ...hooks.mergeDestinationPayload(false, mergeWorkspaces[1], 'D:\\Shared'),
+});
+assert.equal(mergeAck.session.id, 'session-merged-shared');
+assert.equal(fetchCalls[0].url, '/api/session-manager-enhanced/merge');
+assert.deepEqual(fetchCalls[0].body, { sourceIds: [selParent], targetId: selExtra, order: [selParent, selExtra], preset: 'standard', keepOriginals: true, targetPath: 'D:\\Shared', targetWorkspaceId: 'ws-shared-b' }, 'merge request carries the chosen shared-directory workspace id');
+assert.match(store.state.toast.message, /共享目录合并/, 'successful merge toast still reports the merged title');
 
 // ---------------------------------------------------------------------------
 // v0.4.9-alpha.1 build 2: read-only archived preview and one-turn undo.
@@ -674,8 +785,12 @@ assert.equal(canUndoSession(null), false);
 
 store.state = { ...selectState, sessions: [...selectState.sessions, archivedIdle] };
 const archivedMenu = Array.from(sessionMenu.resolve({ sessionId: archivedIdle.id }));
-assert.deepEqual(archivedMenu.map((action) => action.id), ['dsme.preview', 'dsme.merge', 'dsme.move', 'dsme.backup', 'dsme.undo', 'dsme.stop', 'dsme.delete']);
-assert.deepEqual(archivedMenu.map((action) => action.icon && action.icon.key), ['dsme.preview', 'dsme.merge', 'dsme.move', 'dsme.backup', 'dsme.undo', 'dsme.release', 'dsme.delete'], 'archived preview carries the eye icon and every other action stays aligned');
+assert.deepEqual(archivedMenu.map((action) => action.id), ['dsme.preview', 'dsme.merge', 'dsme.move', 'dsme.backup', 'dsme.undo']);
+assert.deepEqual(archivedMenu.map((action) => action.icon && action.icon.key), ['dsme.preview', 'dsme.merge', 'dsme.move', 'dsme.backup', 'dsme.undo'], 'archived preview carries the eye icon and every other plugin action stays aligned');
+const archivedUndo = archivedMenu.find((action) => action.id === 'dsme.undo');
+assert.equal(archivedUndo.afterContent, true);
+assert.equal(archivedUndo.order, 800);
+assert.ok(!archivedMenu.some((action) => action.id === 'dsme.stop' || action.id === 'dsme.delete'), 'archived menu also relies on native Delete and no longer shows plugin Release/Delete');
 archivedMenu.find((action) => action.id === 'dsme.preview').run();
 assert.equal(store.state.dialog.kind, 'preview');
 assert.equal(store.state.dialog.id, archivedIdle.id);
@@ -688,10 +803,12 @@ assert.equal(store.state.dialog.id, archivedIdle.id);
 const heldIdle = { ...archivedIdle, id: 'session-held-idle', title: 'Held sample', archived: false, live: true };
 store.state = { ...selectState, sessions: [...selectState.sessions, heldIdle] };
 const heldUndoMenu = Array.from(sessionMenu.resolve({ sessionId: heldIdle.id }));
-assert.ok(heldUndoMenu.some((action) => action.id === 'dsme.stop'), 'held sessions keep the separate Release action');
+assert.ok(!heldUndoMenu.some((action) => action.id === 'dsme.stop' || action.id === 'dsme.delete'), 'held sessions no longer expose plugin Release or Delete in the native context menu');
 const heldUndo = heldUndoMenu.find((action) => action.id === 'dsme.undo');
-assert.ok(heldUndo, 'held sessions expose Undo directly as well as Open and Release');
+assert.ok(heldUndo, 'held sessions expose the combined Undo action directly below native Delete');
 assert.match(heldUndo.label, /解除占用并撤回/);
+assert.equal(heldUndo.afterContent, true);
+assert.equal(heldUndo.order, 800);
 heldUndo.run();
 assert.equal(store.state.dialog.kind, 'undo');
 assert.equal(store.state.dialog.id, heldIdle.id);
@@ -742,12 +859,99 @@ const normalThenDanger = (menu, label) => {
 normalThenDanger(heldMenu, 'held regular menu');
 normalThenDanger(runningRootMenu, 'running regular menu');
 normalThenDanger(archivedMenu, 'archived regular menu');
-assert.equal(archivedMenu.find((action) => action.id === 'dsme.undo').danger, true);
-assert.equal(archivedMenu.find((action) => action.id === 'dsme.delete').danger, true);
+assert.equal(archivedUndo.danger, true);
 assert.equal(archivedMenu.find((action) => action.id === 'dsme.preview').danger, undefined);
-assert.equal(archivedMenu.find((action) => action.id === 'dsme.undo').separatorBefore, true, 'a separator opens the red danger group');
-assert.ok(archivedMenu.findIndex((action) => action.id === 'dsme.delete') === archivedMenu.length - 1, 'permanent delete stays the last action');
+assert.equal(archivedUndo.afterContent, true, 'undo joins native after-content actions instead of opening a danger group before native Archive');
+assert.equal(archivedUndo.order, 800);
+assert.equal(archivedUndo.separatorBefore, undefined, 'no extra separator is added inside the native tail group');
+assert.equal(archivedMenu.some((action) => action.id === 'dsme.delete' || action.id === 'dsme.stop'), false, 'native Delete is the only permanent-delete entry and idle/held sessions have no plugin Release entry');
 
+// DSH 0.4.1-alpha.2 contributes archive (white, afterContent, order 600) and
+// delete (danger, afterContent, order 700). Simulate its stable tail ordering:
+// plugin undo (800) must render directly below native Delete, and a running
+// session's plugin Stop (900) follows in the same contiguous red tail.
+const nativeTail = [
+  { id: 'native.archive', danger: false, afterContent: true, order: 600 },
+  { id: 'native.delete', danger: true, afterContent: true, order: 700 },
+];
+const renderTail = (pluginMenu) => [...nativeTail, ...pluginMenu.filter((action) => action.afterContent === true)]
+  .sort((left, right) => left.order - right.order)
+  .map((action) => action.id);
+assert.deepEqual(renderTail(archivedMenu), ['native.archive', 'native.delete', 'dsme.undo'], 'native white Archive and red Delete come first, then plugin Undo directly below Delete');
+assert.deepEqual(renderTail(runningRootMenu), ['native.archive', 'native.delete', 'dsme.undo', 'dsme.stop'], 'running session keeps plugin Stop after Undo in one contiguous native tail');
+assert.deepEqual(renderTail(heldMenu), ['native.archive', 'native.delete', 'dsme.undo'], 'held session exposes the combined release-and-undo action directly below native Delete');
+for (const menu of [sessionActions, orphanMenu, liveChildMenu, parentMenu, runningChildMenu, heldMenu, runningRootMenu, archivedMenu]) {
+  assert.equal(Array.from(menu).some((action) => action.id === 'dsme.delete'), false, 'no plugin Delete remains in any native context-menu state');
+  assert.equal(Array.from(menu).some((action) => action.id === 'dsme.stop' && /释放/.test(action.label)), false, 'no plugin Release wording remains in any native context-menu state');
+}
+
+// Hosts older than DSH 0.4.1-alpha.2 keep the complete original plugin menu:
+// plugin Delete and the Release/Stop entry remain, and undo stays in the
+// plugin danger group before them rather than using native afterContent slots.
+const modernBoot = windowStub.__DSH_BOOT__;
+windowStub.__DSH_BOOT__ = { release: { version: '0.4.1-alpha.1' } };
+const legacyIds = ['dsme.merge', 'dsme.move', 'dsme.backup', 'dsme.undo', 'dsme.stop', 'dsme.delete'];
+const legacyIcons = ['dsme.merge', 'dsme.move', 'dsme.backup', 'dsme.undo', 'dsme.release', 'dsme.delete'];
+store.state = { ...selectState };
+const legacyIdle = Array.from(sessionMenu.resolve({ sessionId: selParent }));
+assert.deepEqual(legacyIdle.map((action) => action.id), legacyIds, '0.4.1-alpha.1 keeps the original six-item idle menu');
+assert.deepEqual(legacyIdle.map((action) => action.icon && action.icon.key), legacyIcons, 'legacy idle icons are unchanged');
+const legacyIdleUndo = legacyIdle.find((action) => action.id === 'dsme.undo');
+assert.equal(legacyIdleUndo.separatorBefore, true);
+assert.equal(legacyIdleUndo.afterContent, undefined, 'legacy undo does not request the native-only tail layout');
+assert.equal(legacyIdleUndo.order, undefined);
+const legacyIdleStop = legacyIdle.find((action) => action.id === 'dsme.stop');
+assert.match(legacyIdleStop.label, /释放会话占用/);
+assert.equal(legacyIdleStop.disabled, true, 'legacy idle release placeholder stays visible and disabled');
+assert.equal(legacyIdleStop.danger, true);
+assert.equal(legacyIdle.find((action) => action.id === 'dsme.delete').disabled, false);
+
+store.state = { ...heldState };
+const legacyHeld = Array.from(sessionMenu.resolve({ sessionId: selHeldRoot }));
+assert.deepEqual(legacyHeld.map((action) => action.id), legacyIds, 'legacy held menu is unchanged');
+assert.deepEqual(legacyHeld.map((action) => action.icon && action.icon.key), legacyIcons);
+const legacyHeldStop = legacyHeld.find((action) => action.id === 'dsme.stop');
+assert.match(legacyHeldStop.label, /释放被占用的会话/);
+assert.equal(legacyHeldStop.disabled, false);
+assert.equal(legacyHeldStop.afterContent, undefined);
+
+store.state = { ...selectState };
+const legacyRunning = Array.from(sessionMenu.resolve({ sessionId: selRunningRoot }));
+assert.deepEqual(legacyRunning.map((action) => action.id), legacyIds, 'legacy running menu keeps six items and trailing plugin delete');
+assert.deepEqual(legacyRunning.map((action) => action.icon && action.icon.key), ['dsme.merge', 'dsme.move', 'dsme.backup', 'dsme.undo', 'dsme.stop', 'dsme.delete']);
+const legacyRunningStop = legacyRunning.find((action) => action.id === 'dsme.stop');
+assert.match(legacyRunningStop.label, /停止运行中的会话/);
+assert.equal(legacyRunningStop.disabled, false);
+assert.equal(legacyRunningStop.afterContent, undefined);
+assert.equal(legacyRunning.find((action) => action.id === 'dsme.delete').disabled, true);
+
+store.state = { ...selectState };
+const legacyOrphan = Array.from(sessionMenu.resolve({ sessionId: selOrphanChild }));
+assert.deepEqual(legacyOrphan.map((action) => action.id), ['dsme.backup', 'dsme.delete'], 'legacy orphan subagent keeps plugin delete');
+const legacyOrphanDelete = legacyOrphan.find((action) => action.id === 'dsme.delete');
+assert.equal(legacyOrphanDelete.disabled, false);
+assert.equal(legacyOrphanDelete.danger, true);
+const legacyLiveChild = Array.from(sessionMenu.resolve({ sessionId: selLiveChild }));
+assert.deepEqual(legacyLiveChild.map((action) => action.id), ['dsme.backup', 'dsme.delete'], 'legacy live child keeps explanatory disabled delete');
+assert.equal(legacyLiveChild.find((action) => action.id === 'dsme.delete').disabled, true);
+assert.match(legacyLiveChild.find((action) => action.id === 'dsme.delete').label, /父会话/);
+const legacyRunningChild = Array.from(sessionMenu.resolve({ sessionId: selRunningChild }));
+assert.equal(legacyRunningChild.find((action) => action.id === 'dsme.delete').disabled, true, 'legacy running child delete stays disabled');
+
+store.state = { ...selectState, sessions: [...selectState.sessions, archivedIdle] };
+const legacyArchived = Array.from(sessionMenu.resolve({ sessionId: archivedIdle.id }));
+assert.deepEqual(legacyArchived.map((action) => action.id), ['dsme.preview', 'dsme.merge', 'dsme.move', 'dsme.backup', 'dsme.undo', 'dsme.stop', 'dsme.delete'], 'legacy archived menu keeps preview plus six original actions');
+assert.deepEqual(legacyArchived.map((action) => action.icon && action.icon.key), ['dsme.preview', 'dsme.merge', 'dsme.move', 'dsme.backup', 'dsme.undo', 'dsme.release', 'dsme.delete']);
+assert.equal(legacyArchived.find((action) => action.id === 'dsme.undo').separatorBefore, true);
+assert.equal(legacyArchived.find((action) => action.id === 'dsme.undo').afterContent, undefined);
+
+windowStub.__DSH_BOOT__ = {};
+store.state = { ...selectState };
+assert.deepEqual(Array.from(sessionMenu.resolve({ sessionId: selParent }), (action) => action.id), legacyIds, 'missing boot version safely falls back to the legacy menu');
+windowStub.__DSH_BOOT__ = modernBoot;
+assert.deepEqual(Array.from(sessionMenu.resolve({ sessionId: selParent }), (action) => action.id), ['dsme.merge', 'dsme.move', 'dsme.backup', 'dsme.undo'], 'restoring 0.4.1-alpha.2 selects the native-integrated menu again');
+
+reloadCalls = 0;
 fetchCalls.length = 0;
 undoResponse = {
   status: 200,

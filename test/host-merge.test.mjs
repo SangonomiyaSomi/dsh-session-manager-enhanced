@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtemp, mkdir, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises'
+import { mkdtemp, mkdir, readFile, readdir, realpath, rm, stat, writeFile } from 'node:fs/promises'
 import { basename, join } from 'node:path'
 import { tmpdir } from 'node:os'
 import test from 'node:test'
@@ -734,4 +734,101 @@ test('host merge: keeps an orphan catalog reference without blocking the merge',
   const parent = after.find((entry) => entry.header.id === merged.json.session.id)
   assert.ok(parent)
   assert.deepEqual(parent.events.filter((event) => event.type === 'subagent/catalog').map((event) => event.data.childId), ['33333333-3333-4333-8333-333333333333'])
+})
+
+test('host merge: picks and accounts the result by workspace id when directories are shared or multiple', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'dsme-merge-workspace-id-'))
+  const shared = join(root, 'shared')
+  const added = join(root, 'added')
+  await mkdir(shared, { recursive: true })
+  await mkdir(added, { recursive: true })
+  const canonicalShared = await realpath(shared)
+  const canonicalAdded = await realpath(added)
+  const host = makeHost(root, [])
+  t.after(async () => { await rm(root, { recursive: true, force: true }) })
+  // DSH 0.4 workspace entities own directories through an environment and
+  // account sessions durably. Build a registry with two workspaces sharing
+  // the same main directory and a third that owns both shared and added.
+  const environments = new Map()
+  host.registry.environments = {
+    get(id) { return environments.get(id) },
+    mainDirectory(id) {
+      const environment = environments.get(id)
+      return environment && environment.resources[0] ? environment.resources[0].path : undefined
+    },
+  }
+  const addWorkspace = (id, title, dirs) => {
+    const environmentId = 'env-' + id
+    environments.set(environmentId, {
+      resources: dirs.map(path => ({ kind: 'dir', path })),
+      async setResources(resources) { this.resources = resources },
+    })
+    const entity = {
+      id,
+      title,
+      defaultEnvironmentId: environmentId,
+      sessionIds: [],
+      accounts(sessionId) { return this.sessionIds.includes(sessionId) },
+      async attachSession(sessionId) { if (!this.sessionIds.includes(sessionId)) this.sessionIds.push(sessionId) },
+      async detachSession(sessionId) { this.sessionIds = this.sessionIds.filter(value => value !== sessionId) },
+    }
+    host.registry.entities.set(id, entity)
+    return entity
+  }
+  const defaultWorkspace = addWorkspace('ws-shared-default', 'Default', [shared])
+  const educationWorkspace = addWorkspace('ws-shared-education', 'Education', [shared])
+  const multiWorkspace = addWorkspace('ws-multi', 'Multi', [shared, added])
+  defaultWorkspace.sessionIds.push('session-shared-a', 'session-shared-b')
+  await writeSession(root, buildSession('session-shared-a', { title: '共享目录目标', cwd: shared }))
+  await writeSession(root, buildSession('session-shared-b', { title: '共享目录来源', cwd: shared }))
+
+  const options = await host.call('merge/options', {})
+  assert.equal(options.status, 200, JSON.stringify(options.json))
+  assert.deepEqual(options.json.workspaces.map(row => [row.id, row.title, row.path]), [
+    ['ws-shared-default', 'Default', shared],
+    ['ws-shared-education', 'Education', shared],
+    ['ws-multi', 'Multi', shared],
+  ], 'every workspace stays separately addressable by id even when paths are identical')
+  assert.equal(options.json.sessions.find(row => row.id === 'session-shared-a').workspaceId, defaultWorkspace.id)
+
+  const base = { sourceIds: ['session-shared-b'], targetId: 'session-shared-a', preset: 'standard', keepOriginals: true }
+  const beforeLogs = (await host.listLogs()).length
+  const toEducation = await host.call('merge', { ...base, targetPath: shared, targetWorkspaceId: educationWorkspace.id })
+  assert.equal(toEducation.status, 200, JSON.stringify(toEducation.json))
+  const firstId = toEducation.json.session.id
+  assert.equal(toEducation.json.session.workspaceId, educationWorkspace.id)
+  assert.equal(toEducation.json.session.cwd, canonicalShared)
+  assert.ok(educationWorkspace.sessionIds.includes(firstId), 'durable account goes to the explicitly selected workspace')
+  assert.ok(!defaultWorkspace.sessionIds.includes(firstId), 'the other workspace sharing the directory is not charged')
+  assert.ok(!multiWorkspace.sessionIds.includes(firstId))
+  assert.equal((await host.listLogs()).length, beforeLogs + 1)
+  const educationListed = await host.call('list', {})
+  assert.equal(educationListed.json.sessions.find(row => row.id === firstId).workspaceId, educationWorkspace.id, 'listing resolves the merged conversation through durable membership, not the first shared path')
+
+  const ambiguous = await host.call('merge', { ...base, targetPath: shared })
+  assert.equal(ambiguous.status, 409, JSON.stringify(ambiguous.json))
+  assert.equal(ambiguous.json.error.code, 'target-ambiguous')
+  assert.equal((await host.listLogs()).length, beforeLogs + 1, 'an ambiguous legacy path writes nothing')
+  assert.ok(!defaultWorkspace.sessionIds.includes(ambiguous.json.session?.id))
+
+  const notMember = await host.call('merge', { ...base, targetPath: added, targetWorkspaceId: defaultWorkspace.id })
+  assert.equal(notMember.status, 400, JSON.stringify(notMember.json))
+  assert.equal(notMember.json.error.code, 'target-invalid')
+  assert.equal((await host.listLogs()).length, beforeLogs + 1, 'a directory outside the selected workspace writes nothing')
+
+  const unknown = await host.call('merge', { ...base, targetPath: shared, targetWorkspaceId: 'ws-does-not-exist' })
+  assert.equal(unknown.status, 400, JSON.stringify(unknown.json))
+  assert.equal(unknown.json.error.code, 'target-invalid')
+
+  const toAdded = await host.call('merge', { ...base, targetPath: added, targetWorkspaceId: multiWorkspace.id })
+  assert.equal(toAdded.status, 200, JSON.stringify(toAdded.json))
+  const secondId = toAdded.json.session.id
+  assert.equal(toAdded.json.session.workspaceId, multiWorkspace.id)
+  assert.equal(toAdded.json.session.cwd, canonicalAdded, 'the selected added directory becomes the merged session cwd')
+  assert.ok(multiWorkspace.sessionIds.includes(secondId))
+  assert.ok(!defaultWorkspace.sessionIds.includes(secondId))
+  const addedLog = (await host.listLogs()).find(entry => entry.header.id === secondId)
+  assert.ok(addedLog)
+  assert.equal(addedLog.header.cwd, canonicalAdded)
+  assert.equal(addedLog.bucket, projectKey(canonicalAdded))
 })
