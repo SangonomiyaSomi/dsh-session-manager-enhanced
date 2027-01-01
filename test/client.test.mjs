@@ -54,6 +54,7 @@ const queuedLists = [];
 let stopResponse = { status: 200, payload: { ok: true, results: [] } };
 let deleteResponse = { status: 200, payload: { ok: true, results: [] } };
 let moveResponse = { status: 200, payload: { ok: true, results: [] } };
+let mergeResponse = { status: 200, payload: { ok: true, session: { id: 'session-merged', title: 'Merged', preset: 'standard', eventCount: 3 }, deleted: [], warnings: [] } };
 let previewResponse = { status: 200, payload: { ok: true, session: {}, preview: { readOnly: true, items: [], stats: {} } } };
 let undoResponse = { status: 200, payload: { ok: true, plan: { keptEvents: 7, target: { turn: 0 } }, session: {} } };
 let revealResponse = { status: 200, payload: { ok: true, revealed: true, directory: 'C:\\logs\\session-a' } };
@@ -72,6 +73,9 @@ sandbox.fetch = async function (url, init) {
   } else if (String(url).endsWith('/move')) {
     status = moveResponse.status;
     payload = moveResponse.payload;
+  } else if (String(url).endsWith('/merge')) {
+    status = mergeResponse.status;
+    payload = mergeResponse.payload;
   } else if (String(url).endsWith('/preview')) {
     status = previewResponse.status;
     payload = previewResponse.payload;
@@ -97,7 +101,7 @@ sandbox.fetch = async function (url, init) {
 // bundle's public shape. The injected statement only reads factory bindings.
 const testableSource = source.replace(
   '    function visibleSessions(state) {',
-  '    window.__dsmeTestHooks = { visibleSessions: visibleSessions, sessionMatchesFilters: sessionMatchesFilters, initialState: initialState, store: store, sessionSelectionModel: sessionSelectionModel, selectAllIds: selectAllIds, dependentContextIds: dependentContextIds, canStopSession: canStopSession, canUndoSession: canUndoSession, dshUsesNativeDeleteMenu: dshUsesNativeDeleteMenu, refresh: refresh, stopSessions: stopSessions, deleteSessions: deleteSessions, runUndo: runUndo, revealSessionFile: revealSessionFile, revealBackupArchive: revealBackupArchive, StopDialog: StopDialog, PreviewDialog: PreviewDialog, UndoDialog: UndoDialog, SyncTab: SyncTab, formatTimestamp: formatTimestamp, workspaceDirectoryPaths: workspaceDirectoryPaths, MoveDialog: MoveDialog, moveSessions: moveSessions, normalizeUiLocale: normalizeUiLocale, syncLocale: syncLocale, currentUiLocale: function () { return appLocale; }, L: L };\n    function visibleSessions(state) {',
+  '    window.__dsmeTestHooks = { visibleSessions: visibleSessions, sessionMatchesFilters: sessionMatchesFilters, initialState: initialState, store: store, sessionSelectionModel: sessionSelectionModel, selectAllIds: selectAllIds, dependentContextIds: dependentContextIds, canStopSession: canStopSession, canUndoSession: canUndoSession, dshUsesNativeDeleteMenu: dshUsesNativeDeleteMenu, refresh: refresh, stopSessions: stopSessions, deleteSessions: deleteSessions, runUndo: runUndo, revealSessionFile: revealSessionFile, revealBackupArchive: revealBackupArchive, StopDialog: StopDialog, PreviewDialog: PreviewDialog, UndoDialog: UndoDialog, SyncTab: SyncTab, formatTimestamp: formatTimestamp, workspaceDirectoryPaths: workspaceDirectoryPaths, preferredMergeWorkspace: preferredMergeWorkspace, mergeDestinationPayload: mergeDestinationPayload, MergeDialog: MergeDialog, mergeSessions: mergeSessions, MoveDialog: MoveDialog, moveSessions: moveSessions, normalizeUiLocale: normalizeUiLocale, syncLocale: syncLocale, currentUiLocale: function () { return appLocale; }, L: L };\n    function visibleSessions(state) {',
 );
 assert.notEqual(testableSource, source, 'pure session-view hooks located');
 vm.runInNewContext(testableSource, sandbox, { filename: 'lib/client.js' });
@@ -663,6 +667,68 @@ moveResponse = {
 await hooks.moveSessions([selParent], 'D:\\Shared', 'ws-shared-a');
 assert.match(store.state.toast.message, /连同 3 个子智能体上下文/, 'the move toast reports relocated dependent contexts, including repair-only moves');
 assert.match(store.state.toast.message, /已移动 1 个会话/, 'the root result is still summarized');
+
+// ---------------------------------------------------------------------------
+// Merge dialog: the destination is selected by workspace id, never collapsed
+// by its main directory. Multiple workspaces sharing one directory stay
+// separate choices, and a multi-directory workspace can choose its directory.
+// ---------------------------------------------------------------------------
+const mergeWorkspaces = [
+  { id: 'ws-shared-a', title: 'Default', path: 'D:\\Shared', directories: ['D:\\Shared', 'D:\\Added'] },
+  { id: 'ws-shared-b', title: 'Education', path: 'D:\\Shared' },
+  { id: 'ws-lib-a', title: 'DeepSeek Harness', path: 'D:\\Github Library' },
+  { id: 'ws-lib-b', title: 'Vibe Coding', path: 'D:\\Github Library' },
+];
+const preferredShared = hooks.preferredMergeWorkspace(mergeWorkspaces, { workspaceId: 'ws-shared-b', cwd: 'D:\\Shared' });
+assert.equal(preferredShared.workspaceId, 'ws-shared-b', 'target workspace id wins over another workspace sharing the same directory');
+assert.equal(preferredShared.directory, 'D:\\Shared');
+const preferredLibrary = hooks.preferredMergeWorkspace(mergeWorkspaces, { workspaceId: 'ws-lib-b', cwd: 'D:\\Github Library' });
+assert.equal(preferredLibrary.workspaceId, 'ws-lib-b', 'the second workspace sharing a library directory is not replaced by the first');
+assert.equal(preferredLibrary.directory, 'D:\\Github Library');
+const preferredAdded = hooks.preferredMergeWorkspace(mergeWorkspaces, { workspaceId: 'ws-shared-a', cwd: 'D:\\Added' });
+assert.equal(preferredAdded.workspaceId, 'ws-shared-a');
+assert.equal(preferredAdded.directory, 'D:\\Added', 'the target session directory is kept when it is an added directory of its workspace');
+const preferredLegacyCwd = hooks.preferredMergeWorkspace(mergeWorkspaces, { cwd: 'D:\\Github Library' });
+assert.equal(preferredLegacyCwd.workspaceId, 'ws-lib-a', 'a legacy session without workspace id falls back to its directory');
+const preferredFallback = hooks.preferredMergeWorkspace(mergeWorkspaces, { workspaceId: 'ws-missing', cwd: 'D:\\Elsewhere' });
+assert.equal(preferredFallback.workspaceId, 'ws-shared-a', 'an unknown id falls back to the first registered workspace');
+assert.equal(preferredFallback.directory, 'D:\\Shared');
+assert.deepEqual({ ...hooks.preferredMergeWorkspace([], { workspaceId: 'ws-shared-b', cwd: 'D:\\Shared' }) }, { workspace: null, workspaceId: '', directory: '' });
+
+store.state = { ...selectState, workspaces: mergeWorkspaces };
+const mergeDialog = hooks.MergeDialog({ ids: [selParent] });
+const mergeSelects = findNodes(mergeDialog.children, (node) => node.type === 'select');
+const mergeWorkspaceSelect = mergeSelects.find((node) => node.props && node.props['aria-label'] === '合并后会话的工作区');
+assert.ok(mergeWorkspaceSelect, 'merge dialog renders the destination workspace chooser');
+const mergeWorkspaceOptions = findNodes(mergeWorkspaceSelect.children, (node) => node.type === 'option');
+assert.deepEqual(mergeWorkspaceOptions.map((option) => option.props.value), ['ws-shared-a', 'ws-shared-b', 'ws-lib-a', 'ws-lib-b'], 'every workspace is keyed by id, including both pairs sharing main directories');
+assert.deepEqual(mergeWorkspaceOptions.map((option) => option.props.key), ['ws-shared-a', 'ws-shared-b', 'ws-lib-a', 'ws-lib-b'], 'React option keys are workspace ids, never duplicated paths');
+assert.match(collectText(mergeWorkspaceOptions[0]), /Default — D:\\Shared（2 个目录）/, 'multi-directory workspace label reports its directory count');
+assert.match(collectText(mergeWorkspaceOptions[1]), /Education — D:\\Shared/, 'the second workspace at the same path remains visible');
+assert.match(collectText(mergeWorkspaceOptions[2]), /DeepSeek Harness — D:\\Github Library/);
+assert.match(collectText(mergeWorkspaceOptions[3]), /Vibe Coding — D:\\Github Library/, 'a second workspace sharing the library directory is not deduplicated');
+assert.equal(mergeWorkspaceOptions.some((option) => option.props.value === 'D:\\Shared'), false, 'workspace select values are ids, not paths');
+const mergeDialogText = collectText(mergeDialog.children);
+assert.match(mergeDialogText, /按工作区身份精确写入/, 'the dialog tells users the workspace identity is authoritative');
+assert.match(mergeDialogText, /共享同一主目录时会分别列出/, 'the dialog explains shared-directory workspaces are listed separately');
+assert.deepEqual({ ...hooks.mergeDestinationPayload(false, mergeWorkspaces[1], 'D:\\Shared') }, { targetPath: 'D:\\Shared', targetWorkspaceId: 'ws-shared-b' }, 'a registered selection submits its workspace id with its member directory');
+assert.deepEqual({ ...hooks.mergeDestinationPayload(true, mergeWorkspaces[1], 'D:\\Custom') }, { targetPath: 'D:\\Custom' }, 'a custom path does not submit a workspace id');
+assert.deepEqual({ ...hooks.mergeDestinationPayload(false, null, 'D:\\Custom') }, { targetPath: 'D:\\Custom' }, 'no selected workspace sends only the directory');
+assert.ok(source.includes("const preferredDirectory = targetCwd && dirs.some(function (dir) { return comparableFsPath(dir) === comparableFsPath(targetCwd); })"), 'choosing a workspace keeps the target directory only when it belongs to that workspace');
+assert.ok(source.includes("selectedWorkspace && selectedDirectories.length > 1 && !custom"), 'the merge dialog exposes a member-directory chooser for multi-directory workspaces');
+assert.ok(!source.includes("item.path === workspace.path"), 'the old path-only deduplication of workspace choices is gone');
+
+store.state = { ...selectState, workspaces: mergeWorkspaces };
+fetchCalls.length = 0;
+mergeResponse = { status: 200, payload: { ok: true, session: { id: 'session-merged-shared', title: '共享目录合并', preset: 'standard', eventCount: 3, workspaceId: 'ws-shared-b' }, deleted: [], warnings: [] } };
+const mergeAck = await hooks.mergeSessions({
+  sourceIds: [selParent], targetId: selExtra, order: [selParent, selExtra], preset: 'standard', keepOriginals: true,
+  ...hooks.mergeDestinationPayload(false, mergeWorkspaces[1], 'D:\\Shared'),
+});
+assert.equal(mergeAck.session.id, 'session-merged-shared');
+assert.equal(fetchCalls[0].url, '/api/session-manager-enhanced/merge');
+assert.deepEqual(fetchCalls[0].body, { sourceIds: [selParent], targetId: selExtra, order: [selParent, selExtra], preset: 'standard', keepOriginals: true, targetPath: 'D:\\Shared', targetWorkspaceId: 'ws-shared-b' }, 'merge request carries the chosen shared-directory workspace id');
+assert.match(store.state.toast.message, /共享目录合并/, 'successful merge toast still reports the merged title');
 
 // ---------------------------------------------------------------------------
 // v0.4.9-alpha.1 build 2: read-only archived preview and one-turn undo.
