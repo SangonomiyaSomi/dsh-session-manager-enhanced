@@ -54,7 +54,7 @@ An enhanced session-management plugin for DeepSeek Harness (DSH): brings session
 - **Undo one turn**: the fixed **Undo** slot first inspects the checkpoint; confirmation shows how many events are kept or removed, the latest assistant final answer being undone, and the previous assistant final output to restore. Confirming removes the newest turn and everything after its start, restoring the session to the state of the previous completed assistant final answer (a trailing unfinished or failed turn is also trimmed first). A two-turn session can undo its newest turn whenever the first turn has a valid final answer; older complete turns can be undone again one at a time. When no checkpoint exists, the button stays in place but is disabled and greyed out, so a one-turn remainder never opens a dialog that can only fail.
 - **Backup and atomic replacement**: before undo, the original log bytes are backed up beside it as `.undo-backup-<timestamp>.bak`; the log is then atomically replaced and verified. Encoding or write failures attempt to restore the original. After a successful undo, the renderer alone reloads with `window.location.reload()`, the same refresh protocol as `dsh-desktop-power-menu`; the host and session logs stay running. The remounted manager immediately reads the fresh list and shows the new title, size, held state and available actions, with no manual refresh needed. If the reload call throws, it falls back to a forced fresh list read and a warning. A non-archived session is announced again to DSH so it can be opened directly and may show as Held again afterwards; Open works directly without releasing first. An archived session stays archived.
 - **One-step undo for Held sessions**: a Held ordinary session also shows **Undo**, and its confirmation button reads **Release hold and undo**. One confirmation first releases this process's live holder and write handle, then performs the undo, with no separate manual release step. Running sessions must be stopped first; subagent and side contexts cannot be undone individually.
-- **Fixed action slots, context-menu groups and icons**: every row keeps four action columns in the fixed order Open, Preview, Undo, Release (Stop while running). Running, Held and Archived badges sit beside the title instead of inside the button strip. Unavailable actions remain in place, greyed out rather than disappearing, so columns stay aligned and a Held row never pushes Release out. The context menu puts normal white actions first (Preview when archived, Merge, Move, Backup) and groups all red danger actions at the end (Undo, Release/Stop, Delete), with permanent Delete always last. Every menu item carries a semantic, theme-aware outline icon, and workspace Import has an upload icon as well.
+- **Fixed action slots, context-menu groups and icons**: every row keeps four action columns in the fixed order Open, Preview, Undo, Release (Stop while running). Running, Held and Archived badges sit beside the title instead of inside the button strip. Unavailable actions remain in place, greyed out rather than disappearing, so columns stay aligned and a Held row never pushes Release out. The context menu adapts to the DSH version: `0.4.1-alpha.2` and newer provide native Archive and Delete; the plugin contributes only white normal actions (Preview when archived, Merge, Move, Backup) and places Undo directly below native Delete (Held sessions still say Undo together with release), while running sessions keep the plugin Stop action. Release and single-session deletion remain available from the manager's row and bulk actions. DSH `0.4.1-alpha.1` and older keep the original complete plugin menu: white normal actions first, then red danger actions (Undo, Release/Stop, Delete) with Delete last. Every plugin menu item carries a semantic, theme-aware outline icon, and workspace Import has an upload icon as well.
 - **Open file location**: the session table keeps the original four action slots with no fifth column; the former Open button becomes Location. Clicking it asks the host to resolve the real log from the session id and reveal it in the system file manager (Explorer selects the log on Windows, Finder reveals it on macOS, and the containing directory opens on Linux). Open conversations from the native sidebar or by double-clicking a row. Paths supplied by a request are never accepted; only a currently locatable session id is used. Saved logs remain locatable for archived sessions, subagent contexts and running sessions, and failures are reported with a clear message.
 - **Reveal backup archives from pending details**: every row in the Sync page's pending locally-deleted main-session list has an Open file location button at the right. The host resolves the archive zip purely from the pending session id and the configured backup index, then asks the system file manager to reveal and select that archive. Only real pending main sessions are eligible; subagent contexts, other sessions and paths supplied by a request are rejected. A missing or not-yet-downloaded archive produces an explicit message.
 
@@ -101,7 +101,7 @@ An enhanced session-management plugin for DeepSeek Harness (DSH): brings session
 
 ## Requirements
 
-- DeepSeek Harness **0.3.x / 0.4.x**; both workspace generations are supported. Verified on DSH `0.3.0-rc.5`, `0.4.0-rc.2` and `0.4.1-alpha.1`, and declared compatible with the whole **`0.4.1` series** until interface changes expected in `0.4.2-alpha.1`.
+- DeepSeek Harness **0.3.x / 0.4.x**; both workspace generations are supported. Verified on DSH `0.3.0-rc.5`, `0.4.0-rc.2` and `0.4.1-alpha.1`, and adapted for the native context-menu integration in **`0.4.1-alpha.2`**. The menu selects its layout by DSH version and supports the whole `0.4.1` series.
 - Only DSH's default JSONL session backend (including zstd-compressed logs) is supported. With optional non-JSONL backends such as SQLite, file-backed management routes refuse to operate rather than risk corruption.
 - Git sync requires a working local `git`. OneDrive sync requires OneDrive installed and a dedicated subfolder under its root.
 - The plugin has no third-party runtime dependencies and needs no compiler or bundler. Tests and CLI helpers run on Node.js; this release passed on system Node.js 26 and DSH's bundled Node.js 24.
@@ -130,19 +130,25 @@ npm pack
 dsh plugin --profile <profile> add .\dsh-session-manager-enhanced-<version>.tgz
 ```
 
-Read the verification workflow in [docs/Development.en.md](docs/Development.en.md) before releasing. Version summaries and the detailed feature development log are both in that document; the stable release notes are in [docs/release-notes-v0.4.10.md](docs/release-notes-v0.4.10.md).
+Read the verification workflow in [docs/Development.en.md](docs/Development.en.md) before releasing. Version summaries and the detailed feature development log are both in that document; alpha-branch release notes are in [docs/release-notes-v0.4.11.md](docs/release-notes-v0.4.11.md).
 
 ## Install
 
-- In DSH: open **Plugins** → **Add plugin** → type `dsh-session-manager-enhanced` → **Install**.
-- Install from npm in PowerShell:
-  ```sh
-  dsh plugin --profile <profile> add dsh-session-manager-enhanced@0.4.10
-  ```
-- Install the GitHub Release asset in PowerShell:
-  ```sh
-  dsh plugin --profile <profile> add https://github.com/SangonomiyaSomi/dsh-session-manager-enhanced/releases/download/v0.4.10/dsh-session-manager-enhanced-0.4.10.tgz
-  ```
+> `v0.4.11` on the `alpha` branch is a GitHub prerelease for DSH `0.4.1-alpha.2`. Install it only from the GitHub Pre-release asset or the local verification package; it is not published to npm or the plugin marketplace. See `main` for the stable release.
+
+**From a GitHub prerelease asset**
+
+```sh
+dsh plugin --profile <profile> add https://github.com/SangonomiyaSomi/dsh-session-manager-enhanced/releases/download/v0.4.11/dsh-session-manager-enhanced-0.4.11.tgz
+```
+
+**From a local tgz**
+
+Choose the local `dsh-session-manager-enhanced-0.4.11.tgz` from the DSH plugin page, or run:
+
+```sh
+dsh plugin --profile <profile> add <local-path>\dsh-session-manager-enhanced-0.4.11.tgz
+```
 
 Restart DSH after installing or updating. Back up `.dsh/sessions`, `.dsh/storages` and your sync repository first.
 
